@@ -5,7 +5,7 @@ import { getCaptureAvailability, updateCaptureKey } from './capture-api.js';
 import { createVoiceControls } from './dictation.js';
 import { intakeProviders, recordingMinuteOptions, voiceProviders } from './voice-providers.js';
 import {
-  daysFrom, initialState, isToday, isWorkspaceChange, localDate, makeBackup, makeTask, mergeTasks,
+  daysFrom, initialState, isClockTime, isToday, isWorkspaceChange, localDate, makeBackup, makeTask, mergeTasks,
   newId, normalizeTask, orderTasks, parseBackup, parseCapture, readState, sampleTasks, saveState,
 } from './tasks.js';
 import { isVoiceReference, matchVoiceTasks, parseVoiceTasks } from './voice-tasks.js';
@@ -13,7 +13,7 @@ import { applyTaskSync, newSyncState, trackTaskChanges } from './task-sync-state
 import { startTaskSync, syncMessages } from './task-sync.js';
 import {
   buildCalendarIcs, connectGcal, disconnectGcal, disconnectServerGcal, exchangeServerGcalCode,
-  fetchServerGcalStatus, isGcalConnected, readGcalConfig, requestGcalAuthCode, saveGcalConfig,
+  fetchServerGcalStatus, isGcalConnected, localTimeZone, readGcalConfig, requestGcalAuthCode, saveGcalConfig,
   saveServerGcalConfig, syncTasksToGoogleCalendar, triggerServerGcalSync,
 } from './google-calendar.js';
 import {
@@ -250,6 +250,7 @@ async function saveGcalForm(form, { silent = false } = {}) {
         calendarId,
         autoSync,
         keepCompleted,
+        timeZone: localTimeZone(),
       });
       gcalConfig = saveGcalConfig({ clientId, calendarId, autoSync, keepCompleted, dirty: false });
       if (!silent) notify('Google Calendar settings saved on server.');
@@ -676,6 +677,11 @@ function paintTaskDetails(refresh = []) {
     for (const btn of $$('.segmented-btn', group)) {
       btn.setAttribute('aria-pressed', String(btn.dataset.value === currentVal));
     }
+  }
+  const clockInput = $('#task-edit-clock', form);
+  if (clockInput) {
+    const dueTimeVal = form.elements.namedItem('dueTime')?.value ?? '';
+    clockInput.value = isClockTime(dueTimeVal) ? dueTimeVal : '';
   }
   savedTaskFields = values;
   $('#task-completed', form).hidden = !task.completedAt;
@@ -1196,6 +1202,10 @@ const actions = {
     for (const sibling of $$(`[data-field-group="${field}"] .segmented-btn`, form)) {
       sibling.setAttribute('aria-pressed', String(sibling.dataset.value === value));
     }
+    if (field === 'dueTime') {
+      const clockInput = $('#task-edit-clock', form);
+      if (clockInput) clockInput.value = '';
+    }
     paintTaskEditActions(form);
   },
   'set-field-minutes': (button) => {
@@ -1396,6 +1406,13 @@ document.addEventListener('input', (event) => {
   if (event.target.id === 'quick-capture-input') paintQuickCapturePreview();
   const form = event.target.form;
   if (form?.id === 'task-edit-form') {
+    if (event.target.id === 'task-edit-clock') {
+      const val = event.target.value;
+      form.elements.dueTime.value = val;
+      for (const sibling of $$('[data-field-group="dueTime"] .segmented-btn', form)) {
+        sibling.setAttribute('aria-pressed', String(sibling.dataset.value === val));
+      }
+    }
     $('#task-edit-error', form).textContent = '';
     paintTaskEditActions(form);
   }

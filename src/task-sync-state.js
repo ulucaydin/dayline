@@ -2,7 +2,7 @@ import { newId } from './tasks.js';
 
 export const syncBatchSize = 24;
 export const syncPageSize = 64;
-const taskFields = ['title', 'space', 'due', 'plan', 'priority', 'minutes', 'notes', 'steps', 'completedAt'];
+const taskFields = ['title', 'space', 'due', 'dueTime', 'plan', 'priority', 'minutes', 'notes', 'steps', 'completedAt'];
 
 function mutation(id, base, before, after, undoOf = null) {
   return { id, key: newId(), base, before, after, undoOf };

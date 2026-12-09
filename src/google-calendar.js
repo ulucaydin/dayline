@@ -1,4 +1,4 @@
-import { daysFrom, newId, spaces } from './tasks.js';
+import { daysFrom, dueTimeText, dueTimeValue, isClockTime, newId, spaces } from './tasks.js';
 
 const configKey = 'dayline.gcal.v1';
 const sessionKey = 'dayline.gcal.session.v1';
@@ -214,30 +214,89 @@ export function daylineEventId(taskId) {
   return `d1${toBase32Hex(bytes.slice(0, 48))}${toBase32Hex(tail)}`;
 }
 
-export function buildDaylineEvent(task, { deviceId = '' } = {}) {
+export function localTimeZone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    return 'UTC';
+  }
+}
+
+function timedRange(date, clockTime, durationMinutes, timeZone = localTimeZone()) {
+  const [year, month, day] = date.split('-').map(Number);
+  const [hour, minute] = clockTime.split(':').map(Number);
+  const duration = Number.isInteger(durationMinutes) && durationMinutes > 0 ? durationMinutes : 30;
+  const totalMinutes = hour * 60 + minute + duration;
+  const dayOverflow = Math.floor(totalMinutes / 1440);
+  const endMins = totalMinutes % 1440;
+  const endDate = dayOverflow ? daysFrom(date, dayOverflow) : date;
+  const endHour = Math.floor(endMins / 60);
+  const endMinute = endMins % 60;
+  const endH = String(endHour).padStart(2, '0');
+  const endM = String(endMinute).padStart(2, '0');
+  const offsetFor = (y, mo, d, h, mi) => {
+    const local = new Date(y, mo - 1, d, h, mi, 0);
+    const off = -local.getTimezoneOffset();
+    const sign = off >= 0 ? '+' : '-';
+    const abs = Math.abs(off);
+    return `${sign}${String(Math.floor(abs / 60)).padStart(2, '0')}:${String(abs % 60).padStart(2, '0')}`;
+  };
+  const [ey, emo, ed] = endDate.split('-').map(Number);
+  return {
+    start: { dateTime: `${date}T${clockTime}:00${offsetFor(year, month, day, hour, minute)}`, timeZone },
+    end: { dateTime: `${endDate}T${endH}:${endM}:00${offsetFor(ey, emo, ed, endHour, endMinute)}`, timeZone },
+    icsStart: `${date.replace(/-/g, '')}T${clockTime.replace(':', '')}00`,
+    icsEnd: `${endDate.replace(/-/g, '')}T${endH}${endM}00`,
+  };
+}
+
+export function gcalPatchPayload(payload) {
+  const timed = Boolean(payload?.start?.dateTime);
+  return {
+    ...payload,
+    start: timed ? { ...payload.start, date: null } : { ...payload.start, dateTime: null, timeZone: null },
+    end: timed ? { ...payload.end, date: null } : { ...payload.end, dateTime: null, timeZone: null },
+  };
+}
+
+export function buildDaylineEvent(task, { deviceId = '', timeZone = localTimeZone() } = {}) {
   const date = taskCalendarDate(task);
+  const dueTime = dueTimeValue(task.dueTime);
+  const timed = isClockTime(dueTime);
   const donePrefix = task.completedAt ? '✓ ' : '';
   const summary = `${donePrefix}${task.title}`.slice(0, 240);
   const details = [
     `Space: ${spaces[task.space]?.label ?? 'Inbox'}`,
     task.priority && task.priority !== 'normal' ? `Priority: ${task.priority[0].toUpperCase()}${task.priority.slice(1)}` : '',
     task.minutes ? `Estimate: ${task.minutes} min` : '',
+    dueTime && !timed ? `Time window: ${dueTimeText(dueTime)}` : '',
     task.plan && task.due && task.plan !== task.due ? `Planned for: ${task.plan}` : '',
-    task.due ? `Due: ${task.due}` : '',
+    task.due ? `Due: ${task.due}${dueTime ? ` (${dueTimeText(dueTime)})` : ''}` : '',
     task.notes ? `\n${task.notes}` : '',
     task.steps?.length ? `\nSteps:\n${task.steps.map((s) => `${s.done ? '[x]' : '[ ]'} ${s.title}`).join('\n')}` : '',
     '\nSynced by Dayline',
   ].filter(Boolean).join('\n');
 
-  const endDate = daysFrom(date, 1);
-  const hashInput = JSON.stringify([summary, details, date, endDate]);
+  let start;
+  let end;
+  const duration = timed ? (task.minutes || 30) : 0;
+  if (timed) {
+    const range = timedRange(date, dueTime, duration, timeZone);
+    start = range.start;
+    end = range.end;
+  } else {
+    start = { date };
+    end = { date: daysFrom(date, 1) };
+  }
+
+  const hashInput = JSON.stringify([summary, details, date, dueTime, duration]);
   const hash = simpleHash(hashInput);
 
   return {
     summary,
     description: details,
-    start: { date },
-    end: { date: endDate },
+    start,
+    end,
     transparency: 'transparent',
     extendedProperties: {
       private: {
@@ -309,8 +368,14 @@ export function computeSyncPlan(tasks, remoteEvents, { keepCompleted = false, de
     managedByTaskId.delete(taskId);
     const existingHash = existing.extendedProperties?.private?.[managedHashKey];
     const targetHash = payload.extendedProperties.private[managedHashKey];
-    const sameDates = existing.start?.date === payload.start.date && existing.end?.date === payload.end.date;
-    if (existingHash === targetHash && existing.summary === payload.summary && sameDates) {
+    const existingTimed = Boolean(existing.start?.dateTime);
+    const targetTimed = Boolean(payload.start?.dateTime);
+    const sameTiming = existingTimed === targetTimed && (
+      targetTimed
+        ? true
+        : (existing.start?.date === payload.start?.date && existing.end?.date === payload.end?.date)
+    );
+    if (existingHash === targetHash && existing.summary === payload.summary && sameTiming) {
       unchanged += 1;
     } else {
       toUpdate.push({ taskId, event: existing, payload });
@@ -357,7 +422,8 @@ export function computeIncrementalPlan(tasks, eventCache, { keepCompleted = fals
     }
     remaining.delete(taskId);
     const targetHash = payload.extendedProperties.private[managedHashKey];
-    if (cached.hash === targetHash && cached.date === payload.start.date && cached.summary === payload.summary) {
+    const targetDate = payload.start?.date || payload.start?.dateTime?.slice(0, 10) || '';
+    if (cached.hash === targetHash && cached.date === targetDate && cached.summary === payload.summary) {
       unchanged += 1;
     } else {
       toUpdate.push({ taskId, eventId: cached.eventId, payload });
@@ -476,7 +542,7 @@ export async function triggerServerGcalSync() {
     credentials: 'same-origin',
     cache: 'no-store',
     signal: AbortSignal.timeout(25_000),
-    body: '{}',
+    body: JSON.stringify({ timeZone: localTimeZone() }),
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.error || 'Google Calendar sync failed.');
@@ -631,7 +697,7 @@ export async function createOrReviveDaylineEvent(base, taskId, payload, fetchOpt
     if (isDaylineManagedEvent(existing)) {
       return gcalFetch(`${base}/${encodeURIComponent(customId)}`, {
         method: 'PATCH',
-        body: JSON.stringify({ ...payload, status: 'confirmed' }),
+        body: JSON.stringify({ ...gcalPatchPayload(payload), status: 'confirmed' }),
       }, fetchOpts);
     }
     // Extremely unlikely ID collision with a non-Dayline event: never touch it; create with server-assigned ID.
@@ -646,7 +712,7 @@ function cacheEntryFrom(eventId, payload) {
   return {
     eventId,
     hash: payload.extendedProperties.private[managedHashKey],
-    date: payload.start.date,
+    date: payload.start?.date || payload.start?.dateTime?.slice(0, 10) || '',
     summary: payload.summary,
   };
 }
@@ -726,7 +792,7 @@ export async function syncTasksToGoogleCalendar(tasks, { interactive = true, for
           }
           await gcalFetch(`${base}/${encodeURIComponent(eventId)}`, {
             method: 'PATCH',
-            body: JSON.stringify(payload),
+            body: JSON.stringify(gcalPatchPayload(payload)),
           });
           eventCache[taskId] = cacheEntryFrom(eventId, payload);
           updated += 1;
@@ -780,7 +846,7 @@ export async function syncTasksToGoogleCalendar(tasks, { interactive = true, for
       freshCache[taskId] = {
         eventId: event.id,
         hash: event.extendedProperties.private[managedHashKey] || '',
-        date: event.start?.date || '',
+        date: event.start?.date || event.start?.dateTime?.slice(0, 10) || '',
         summary: event.summary || '',
       };
     }
@@ -796,7 +862,7 @@ export async function syncTasksToGoogleCalendar(tasks, { interactive = true, for
       assertDaylineOwned(event);
       await gcalFetch(`${base}/${encodeURIComponent(event.id)}`, {
         method: 'PATCH',
-        body: JSON.stringify(payload),
+        body: JSON.stringify(gcalPatchPayload(payload)),
       });
       freshCache[taskId] = cacheEntryFrom(event.id, payload);
       updated += 1;
@@ -845,13 +911,16 @@ export function buildCalendarIcs(tasks, { keepCompleted = false } = {}) {
     if (task.completedAt && !keepCompleted) continue;
     const date = taskCalendarDate(task);
     if (!date) continue;
+    const dueTime = dueTimeValue(task.dueTime);
     const event = buildDaylineEvent(task);
+    const timed = isClockTime(dueTime);
+    const range = timed ? timedRange(date, dueTime, task.minutes || 30) : null;
     lines.push(
       'BEGIN:VEVENT',
       `UID:dayline-${task.id}@dayline.app`,
       `DTSTAMP:${stamp}`,
-      `DTSTART;VALUE=DATE:${event.start.date.replace(/-/g, '')}`,
-      `DTEND;VALUE=DATE:${event.end.date.replace(/-/g, '')}`,
+      timed ? `DTSTART:${range.icsStart}` : `DTSTART;VALUE=DATE:${event.start.date.replace(/-/g, '')}`,
+      timed ? `DTEND:${range.icsEnd}` : `DTEND;VALUE=DATE:${event.end.date.replace(/-/g, '')}`,
       `SUMMARY:${escapeIcsText(event.summary)}`,
       `DESCRIPTION:${escapeIcsText(event.description)}`,
       'TRANSP:TRANSPARENT',

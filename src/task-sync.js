@@ -46,9 +46,14 @@ export function startTaskSync({ read, apply, status }) {
     const abort = new AbortController();
     const timeout = setTimeout(() => abort.abort(), requestTimeout);
     try {
+      let tz = '';
+      try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch {}
       const response = await fetch(new URL('api/task-sync', document.baseURI), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(tz ? { 'X-Dayline-Timezone': tz } : {}),
+        },
         credentials: 'same-origin',
         cache: 'no-store',
         signal: abort.signal,

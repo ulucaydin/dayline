@@ -7,6 +7,13 @@ export const spaces = {
 };
 
 const priorities = { high: 32, normal: 10, low: 0 };
+const dueTimeWindows = {
+  morning: { label: 'Morning', compact: 'AM', minutes: 540 },
+  afternoon: { label: 'Afternoon', compact: 'PM', minutes: 840 },
+  eod: { label: 'EOD', compact: 'EOD', minutes: 1020 },
+  evening: { label: 'Evening', compact: 'Eve', minutes: 1140 },
+};
+const clockTimeRe = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const day = 86_400_000;
 const storageKey = 'dayline.workspace.v1';
 const dateFormat = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
@@ -31,6 +38,10 @@ function monthsFrom(date, offset) {
   return localDate(target);
 }
 
+function endOfMonth(year, monthNumber) {
+  return localDate(new Date(year, monthNumber, 0, 12));
+}
+
 export function dateDistance(from, to) {
   return (Date.parse(to) - Date.parse(from)) / day;
 }
@@ -50,6 +61,42 @@ export function newId() {
   return globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
 
+export function isClockTime(value) {
+  return typeof value === 'string' && clockTimeRe.test(value);
+}
+
+export function dueTimeValue(value) {
+  if (typeof value !== 'string') return '';
+  const clean = value.trim().toLowerCase();
+  if (!clean) return '';
+  if (Object.hasOwn(dueTimeWindows, clean)) return clean;
+  return clockTimeRe.test(clean) ? clean : '';
+}
+
+export function dueTimeSortMinutes(value) {
+  const valid = dueTimeValue(value);
+  if (!valid) return 1440;
+  if (Object.hasOwn(dueTimeWindows, valid)) return dueTimeWindows[valid].minutes;
+  const [hours, minutes] = valid.split(':').map(Number);
+  return hours * 60 + minutes;
+}
+
+export function dueTimeText(value, { compact = false } = {}) {
+  const valid = dueTimeValue(value);
+  if (!valid) return '';
+  if (Object.hasOwn(dueTimeWindows, valid)) {
+    return compact ? dueTimeWindows[valid].compact : dueTimeWindows[valid].label;
+  }
+  const [hours, minutes] = valid.split(':').map(Number);
+  const period = hours >= 12 ? 'PM' : 'AM';
+  const hour12 = hours % 12 || 12;
+  if (compact) {
+    const shortPeriod = hours >= 12 ? 'p' : 'a';
+    return minutes ? `${hour12}:${String(minutes).padStart(2, '0')}${shortPeriod}` : `${hour12}${shortPeriod}`;
+  }
+  return `${hour12}:${String(minutes).padStart(2, '0')} ${period}`;
+}
+
 export function makeTask(fields) {
   const now = Date.now();
   return {
@@ -57,6 +104,7 @@ export function makeTask(fields) {
     title: '',
     space: 'inbox',
     due: '',
+    dueTime: '',
     plan: '',
     priority: 'normal',
     minutes: null,
@@ -82,15 +130,17 @@ const relativeUnit = String.raw`(?:days?|weeks?|months?)`;
 const relativeDate = String.raw`(?:in|within)\s+(?:(?:the\s+)?next\s+(?:${relativeQuantity}\s+)?${relativeUnit}|${relativeQuantity}\s+${relativeUnit})`;
 const timeOfDay = String.raw`morning|afternoon|evening|night|noon|midnight|eod|cob|end\s+of\s+(?:the\s+)?day`;
 const clockTime = String.raw`(?:at\s+)?(?:\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)|\d{1,2}:\d{2})`;
+const standaloneClock = String.raw`(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)|(?:at|by)\s+(?:[01]?\d|2[0-3]):[0-5]\d`;
 const dayLead = String.raw`(?:(?:end\s+of\s+(?:the\s+)?day|eod|cob|first\s+thing)\s+(?:on\s+)?)`;
 const dayQualifier = String.raw`(?:(?:\s+(?:in\s+the|at|by))?\s+(?:${timeOfDay})|\s+${clockTime})`;
 const coreDay = String.raw`day after tomorrow|tomorrow|today|${weekday}|\d{4}-\d{2}-\d{2}|${monthDate}`;
-const todayPhrase = String.raw`tonight|this\s+(?:morning|afternoon|evening)|end\s+of\s+(?:the\s+)?day|eod|cob`;
-const datePhrase = String.raw`${dayLead}?(?:${coreDay})(?:${dayQualifier})?|${todayPhrase}|${relativeDate}`;
+const todayPhrase = String.raw`tonight|this\s+(?:morning|afternoon|evening)|end\s+of\s+(?:the\s+)?day|eod|cob|${standaloneClock}`;
+const periodEnd = String.raw`(?:the\s+)?end\s+of\s+(?:(?:the\s+|this\s+|next\s+)?(?:month|year)|q[1-4](?:\s+\d{4})?|${month}(?:,?\s+\d{4})?|\d{4})|eom|eoy`;
+const datePhrase = String.raw`${periodEnd}|${dayLead}?(?:${coreDay})(?:${dayQualifier})?|${todayPhrase}|${relativeDate}`;
 const standaloneToday = new RegExp(String.raw`^(?:${todayPhrase})$`, 'i');
 const stripDayLead = new RegExp(String.raw`^${dayLead}`, 'i');
 const stripDayQualifier = new RegExp(String.raw`${dayQualifier}$`, 'i');
-const deadlineCue = String.raw`by|before|on|for|no later than|(?:(?:it['’]s|it is|this is)\s+)?due(?:\s+(?:by|on))?|(?:the\s+)?deadline(?:\s+is)?`;
+const deadlineCue = String.raw`by|before|on|for|no later than|(?:(?:it['’]s|it is|this is)\s+)?due(?:\s+(?:by|on|at))?|(?:the\s+)?deadline(?:\s+is)?`;
 const priorityPhrase = String.raw`not\s+(?:important|urgent)|no\s+rush|low\s+priority|normal\s+priority|(?:high|top)\s+priority|important|urgent|asap`;
 const captureTail = (phrase) => new RegExp(String.raw`(?:\s*[,;.!?—]\s+|\s*[,;]\s*|\s+)(?:${phrase})\s*[.!?]*$`, 'i');
 const shorthandTail = captureTail(String.raw`(#work|#personal|#inbox|!high|!low|!normal|p[123]|\d{1,3}m)`);
@@ -99,9 +149,39 @@ const dateTail = captureTail(String.raw`(?:(${deadlineCue})(?:\s*:\s*|\s+))?(${d
 const spaceTail = captureTail(String.raw`(?:(?:it['’]s|it is|this is)\s+)?(?:for|in|under)\s+(?:my\s+)?(work|personal|inbox)(?:\s+(?:space|list))?`);
 const capturePrefix = new RegExp(String.raw`^(?:(work|personal|inbox)\s*:|(${priorityPhrase})\s*:|(?:(by|before|due|on|no later than)\s+)?(${datePhrase})\s*[,;:])\s*`, 'i');
 
+function capturePeriodEnd(normalized, today) {
+  const lower = normalized.toLowerCase();
+  const [currentYear, currentMonth] = today.split('-').map(Number);
+  if (lower === 'eom') return endOfMonth(currentYear, currentMonth);
+  if (lower === 'eoy') return `${currentYear}-12-31`;
+  const match = lower.match(/^(?:the\s+)?end\s+of\s+(.+)$/);
+  if (!match) return '';
+  const target = match[1];
+  if (/^(?:(?:the|this)\s+)?month$/.test(target)) return endOfMonth(currentYear, currentMonth);
+  if (target === 'next month') return endOfMonth(currentYear, currentMonth + 1);
+  if (/^(?:(?:the|this)\s+)?year$/.test(target)) return `${currentYear}-12-31`;
+  if (target === 'next year') return `${currentYear + 1}-12-31`;
+  if (/^\d{4}$/.test(target)) return `${target}-12-31`;
+  const quarter = target.match(/^q([1-4])(?:\s+(\d{4}))?$/);
+  if (quarter) {
+    const qMonth = Number(quarter[1]) * 3;
+    if (quarter[2]) return endOfMonth(Number(quarter[2]), qMonth);
+    const candidate = endOfMonth(currentYear, qMonth);
+    return candidate >= today ? candidate : endOfMonth(currentYear + 1, qMonth);
+  }
+  const words = target.split(/\s+/);
+  const monthNumber = months.indexOf(words[0].slice(0, 3)) + 1;
+  if (monthNumber <= 0) return '';
+  if (words[1] && /^\d{4}$/.test(words[1])) return endOfMonth(Number(words[1]), monthNumber);
+  const candidate = endOfMonth(currentYear, monthNumber);
+  return candidate >= today ? candidate : endOfMonth(currentYear + 1, monthNumber);
+}
+
 function captureDate(phrase, today) {
   const normalized = phrase.trim().replace(/[.,]/g, '').replace(/\s+/g, ' ');
   if (standaloneToday.test(normalized)) return today;
+  const period = capturePeriodEnd(normalized, today);
+  if (period) return period;
   const cleaned = normalized.replace(stripDayLead, '').replace(stripDayQualifier, '').trim();
   const words = cleaned.toLowerCase().split(/\s+/);
   const date = words.join(' ');
@@ -139,9 +219,46 @@ function captureDate(phrase, today) {
   return '';
 }
 
+function extractDueTime(phrase) {
+  const normalized = phrase.trim().toLowerCase().replace(/\s+/g, ' ');
+  const ampm = normalized.match(/(?:^|\s)(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)$/);
+  if (ampm) {
+    let hour = Number(ampm[1]);
+    const minute = ampm[2] ? Number(ampm[2]) : 0;
+    if (hour >= 1 && hour <= 12 && minute >= 0 && minute <= 59) {
+      const isPm = ampm[3].startsWith('p');
+      if (isPm && hour < 12) hour += 12;
+      if (!isPm && hour === 12) hour = 0;
+      return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+    }
+    return '';
+  }
+  const h24 = normalized.match(/(?:^|\s)(?:at\s+)?(\d{1,2}):(\d{2})$/);
+  if (h24) {
+    const hour = Number(h24[1]);
+    const minute = Number(h24[2]);
+    if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
+      return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+    }
+    return '';
+  }
+  if (/\bnoon\b/.test(normalized)) return '12:00';
+  if (/\bmidnight\b/.test(normalized)) return '23:59';
+  if (/\b(?:eod|cob|end of (?:the )?day)\b/.test(normalized)) return 'eod';
+  if (/\b(?:morning|first thing)\b/.test(normalized)) return 'morning';
+  if (/\bafternoon\b/.test(normalized)) return 'afternoon';
+  if (/\b(?:evening|tonight|night)\b/.test(normalized)) return 'evening';
+  return '';
+}
+
 function captureDeadline(phrase, cue, today) {
   const due = captureDate(phrase, today);
-  return due && cue?.toLowerCase() === 'before' ? daysFrom(due, -1) : due;
+  const dueTime = extractDueTime(phrase);
+  if (!due) return null;
+  if (cue?.toLowerCase() === 'before') {
+    return { due: daysFrom(due, -1), dueTime: '' };
+  }
+  return { due, dueTime };
 }
 
 function capturePriority(phrase) {
@@ -172,8 +289,8 @@ function captureSuffix(title, today) {
 
   const date = title.match(dateTail);
   if (date && !date[1] && /\b(?:from|since|through|until|after|dated)\s*$/i.test(title.slice(0, date.index))) return null;
-  const due = date && captureDeadline(date[2], date[1], today);
-  return due ? [date.index, 'due', due] : null;
+  const deadline = date && captureDeadline(date[2], date[1], today);
+  return deadline ? [date.index, 'due', deadline.due, deadline.dueTime] : null;
 }
 
 export function parseCapture(text, today) {
@@ -183,18 +300,22 @@ export function parseCapture(text, today) {
   while (title) {
     const suffix = captureSuffix(title, today);
     if (!suffix || suffix[0] === 0) break;
-    const [index, field, value] = suffix;
+    const [index, field, value, extraTime] = suffix;
     fields[field] ??= value;
+    if (extraTime) fields.dueTime ??= extraTime;
     title = title.slice(0, index).trimEnd();
   }
 
   let prefix;
   while ((prefix = title.match(capturePrefix)) && prefix[0].length < title.length) {
-    const due = prefix[4] && captureDeadline(prefix[4], prefix[3], today);
-    if (prefix[4] && !due) break;
+    const deadline = prefix[4] && captureDeadline(prefix[4], prefix[3], today);
+    if (prefix[4] && !deadline) break;
     if (prefix[1]) fields.space ??= prefix[1].toLowerCase();
     else if (prefix[2]) fields.priority ??= capturePriority(prefix[2]);
-    else fields.due ??= due;
+    else {
+      fields.due ??= deadline.due;
+      if (deadline.dueTime) fields.dueTime ??= deadline.dueTime;
+    }
     title = title.slice(prefix[0].length);
   }
 
@@ -223,20 +344,28 @@ function smartScore(task, today, energy) {
 
   const planned = task.plan && task.plan <= today ? 8 : 0;
   const quick = task.minutes && task.minutes <= 15 ? 6 : 0;
+  let timeUrgency = 0;
+  if (days === 0 && task.dueTime) {
+    const mins = dueTimeSortMinutes(task.dueTime);
+    if (mins < 720) timeUrgency = 8;
+    else if (mins < 1020) timeUrgency = 4;
+    else timeUrgency = 1;
+  }
   let energyFit = 0;
   if (energy === 'light' && task.minutes) {
     if (task.minutes <= 10) energyFit = 38;
     else if (task.minutes <= 20) energyFit = 12;
     else energyFit = -16;
   }
-  return urgency + priorities[task.priority] + planned + quick + energyFit;
+  return urgency + priorities[task.priority] + planned + quick + timeUrgency + energyFit;
 }
 
 export function orderTasks(tasks, { today, energy = 'any', sort = 'smart' }) {
   const bySmart = (a, b) => smartScore(b, today, energy) - smartScore(a, today, energy);
   const sorters = {
     smart: bySmart,
-    date: (a, b) => (a.due || a.plan || '9999').localeCompare(b.due || b.plan || '9999'),
+    date: (a, b) => (a.due || a.plan || '9999').localeCompare(b.due || b.plan || '9999')
+      || (dueTimeSortMinutes(a.dueTime) - dueTimeSortMinutes(b.dueTime)),
     quick: (a, b) => (a.minutes ?? Infinity) - (b.minutes ?? Infinity),
     newest: (a, b) => b.createdAt - a.createdAt,
   };
@@ -309,6 +438,7 @@ export function normalizeTask(raw) {
     title,
     space: Object.hasOwn(spaces, raw.space) ? raw.space : 'inbox',
     due: dateValue(raw.due),
+    dueTime: dueTimeValue(raw.dueTime),
     plan: dateValue(raw.plan),
     priority: Object.hasOwn(priorities, raw.priority) ? raw.priority : 'normal',
     minutes: Number.isInteger(raw.minutes) && raw.minutes > 0 && raw.minutes <= 480 ? raw.minutes : null,

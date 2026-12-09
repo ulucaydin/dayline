@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import {
   buildCalendarIcs, buildDaylineEvent, computeIncrementalPlan, computeSyncPlan,
-  createOrReviveDaylineEvent, daylineEventId, gcalFetch, isDaylineManagedEvent,
+  createOrReviveDaylineEvent, daylineEventId, gcalFetch, gcalPatchPayload, isDaylineManagedEvent,
 } from '../src/google-calendar.js';
-import { parseCapture } from '../src/tasks.js';
+import { dueTimeText, orderTasks, parseCapture } from '../src/tasks.js';
 import { intakeProviders, voiceProviders } from '../src/voice-providers.js';
 import { parseVoiceTasks } from '../src/voice-tasks.js';
 
@@ -22,24 +22,42 @@ const captureCases = [
   ['Within the next 7 days: sign up for the trump account', { title: 'sign up for the trump account', due: '2026-12-14' }],
   ['renew passport within the next month', { title: 'renew passport', due: '2027-01-07' }],
   ['renew passport in 2 months', { title: 'renew passport', due: '2027-02-07' }],
-  ['Bartley presentation updates by tomorrow evening', { title: 'Bartley presentation updates', due: '2026-12-08' }],
-  ['Bartley presentation updates by tomorrow morning', { title: 'Bartley presentation updates', due: '2026-12-08' }],
-  ['Bartley presentation updates tomorrow afternoon', { title: 'Bartley presentation updates', due: '2026-12-08' }],
-  ['Bartley presentation updates by tomorrow in the evening', { title: 'Bartley presentation updates', due: '2026-12-08' }],
-  ['Bartley presentation updates by tomorrow at 5pm', { title: 'Bartley presentation updates', due: '2026-12-08' }],
-  ['Bartley presentation updates by tomorrow evening #work p1 20m', { title: 'Bartley presentation updates', due: '2026-12-08', space: 'work', priority: 'high', minutes: 20 }],
-  ['Bartley presentation updates by Friday morning', { title: 'Bartley presentation updates', due: '2026-12-11' }],
-  ['Bartley presentation updates by end of day Friday', { title: 'Bartley presentation updates', due: '2026-12-11' }],
-  ['Bartley presentation updates by EOD tomorrow', { title: 'Bartley presentation updates', due: '2026-12-08' }],
-  ['Bartley presentation updates first thing tomorrow', { title: 'Bartley presentation updates', due: '2026-12-08' }],
-  ['Bartley presentation updates by EOD', { title: 'Bartley presentation updates', due: '2026-12-07' }],
-  ['Bartley presentation updates this evening', { title: 'Bartley presentation updates', due: '2026-12-07' }],
-  ['Tomorrow morning: Bartley presentation updates', { title: 'Bartley presentation updates', due: '2026-12-08' }],
+  ['Bartley presentation updates by tomorrow evening', { title: 'Bartley presentation updates', due: '2026-12-08', dueTime: 'evening' }],
+  ['Bartley presentation updates by tomorrow morning', { title: 'Bartley presentation updates', due: '2026-12-08', dueTime: 'morning' }],
+  ['Bartley presentation updates tomorrow afternoon', { title: 'Bartley presentation updates', due: '2026-12-08', dueTime: 'afternoon' }],
+  ['Bartley presentation updates by tomorrow in the evening', { title: 'Bartley presentation updates', due: '2026-12-08', dueTime: 'evening' }],
+  ['Bartley presentation updates by tomorrow at 5pm', { title: 'Bartley presentation updates', due: '2026-12-08', dueTime: '17:00' }],
+  ['Bartley presentation updates by tomorrow 9:30 am', { title: 'Bartley presentation updates', due: '2026-12-08', dueTime: '09:30' }],
+  ['Call Alex at 3pm', { title: 'Call Alex', due: '2026-12-07', dueTime: '15:00' }],
+  ['Call Alex by 14:30', { title: 'Call Alex', due: '2026-12-07', dueTime: '14:30' }],
+  ['Lunch with Sam tomorrow noon', { title: 'Lunch with Sam', due: '2026-12-08', dueTime: '12:00' }],
+  ['Bartley presentation updates by tomorrow evening #work p1 20m', { title: 'Bartley presentation updates', due: '2026-12-08', dueTime: 'evening', space: 'work', priority: 'high', minutes: 20 }],
+  ['Bartley presentation updates by Friday morning', { title: 'Bartley presentation updates', due: '2026-12-11', dueTime: 'morning' }],
+  ['Bartley presentation updates by end of day Friday', { title: 'Bartley presentation updates', due: '2026-12-11', dueTime: 'eod' }],
+  ['Bartley presentation updates by EOD tomorrow', { title: 'Bartley presentation updates', due: '2026-12-08', dueTime: 'eod' }],
+  ['Bartley presentation updates first thing tomorrow', { title: 'Bartley presentation updates', due: '2026-12-08', dueTime: 'morning' }],
+  ['Bartley presentation updates by EOD', { title: 'Bartley presentation updates', due: '2026-12-07', dueTime: 'eod' }],
+  ['Bartley presentation updates this evening', { title: 'Bartley presentation updates', due: '2026-12-07', dueTime: 'evening' }],
+  ['Tomorrow morning: Bartley presentation updates', { title: 'Bartley presentation updates', due: '2026-12-08', dueTime: 'morning' }],
+  ['Pay proterty taxes End of January 2027', { title: 'Pay proterty taxes', due: '2027-01-31' }],
+  ['Pay property taxes by the end of January 2027', { title: 'Pay property taxes', due: '2027-01-31' }],
+  ['Pay property taxes end of Jan 2027 #personal p1 15m', { title: 'Pay property taxes', due: '2027-01-31', space: 'personal', priority: 'high', minutes: 15 }],
+  ['Pay property taxes end of January', { title: 'Pay property taxes', due: '2027-01-31' }],
+  ['Pay property taxes end of February 2028', { title: 'Pay property taxes', due: '2028-02-29' }],
+  ['Pay property taxes end of February 2027', { title: 'Pay property taxes', due: '2027-02-28' }],
+  ['Close books by end of this month', { title: 'Close books', due: '2026-12-31' }],
+  ['Close books by EOM', { title: 'Close books', due: '2026-12-31' }],
+  ['Finalize budget by end of next month', { title: 'Finalize budget', due: '2027-01-31' }],
+  ['Renew lease by end of 2027', { title: 'Renew lease', due: '2027-12-31' }],
+  ['Ship roadmap by end of Q1 2027', { title: 'Ship roadmap', due: '2027-03-31' }],
+  ['Ship roadmap by end of Q1', { title: 'Ship roadmap', due: '2027-03-31' }],
+  ['End of January 2027: Pay property taxes', { title: 'Pay property taxes', due: '2027-01-31' }],
   ['Fix the card by next Tuesday. It’s an important item.', { title: 'Fix the car', due: '2026-12-15', priority: 'high' }],
   // Negative checks (no false dates)
   ['Prepare morning standup notes', { title: 'Prepare morning standup notes' }],
   ['Fix night mode contrast', { title: 'Fix night mode contrast' }],
   ['Evening reading list', { title: 'Evening reading list' }],
+  ['Fix video aspect ratio 16:9', { title: 'Fix video aspect ratio 16:9' }],
 ];
 
 for (const [input, expected] of captureCases) {
@@ -53,13 +71,64 @@ assert.deepEqual(parseVoiceTasks('sign up for the trump account within the next 
   { kind: 'create', target: '', fields: { title: 'Sign up for the trump account', due: '2026-12-14' } },
 ]);
 assert.deepEqual(parseVoiceTasks('Bartley presentation updates by tomorrow evening', today, false), [
-  { kind: 'create', target: '', fields: { title: 'Bartley presentation updates', due: '2026-12-08' } },
+  { kind: 'create', target: '', fields: { title: 'Bartley presentation updates', due: '2026-12-08', dueTime: 'evening' } },
 ]);
 assert.deepEqual(parseVoiceTasks('Move Bartley presentation updates to tomorrow morning', today, false), [
-  { kind: 'update', target: 'Bartley presentation updates', fields: { due: '2026-12-08', plan: '2026-12-08' } },
+  { kind: 'update', target: 'Bartley presentation updates', fields: { due: '2026-12-08', plan: '2026-12-08', dueTime: 'morning' } },
 ]);
+assert.deepEqual(parseVoiceTasks('Move it to tomorrow at 3pm', today, true), [
+  { kind: 'update', target: 'it', fields: { due: '2026-12-08', plan: '2026-12-08', dueTime: '15:00' } },
+]);
+
+// Chronological dueTime sorting & formatting checks
+assert.equal(dueTimeText('09:30'), '9:30 AM');
+assert.equal(dueTimeText('15:00'), '3:00 PM');
+assert.equal(dueTimeText('15:00', { compact: true }), '3p');
+assert.equal(dueTimeText('morning'), 'Morning');
+const sameDayOrdered = orderTasks([
+  { id: 'c', title: 'Untimed', due: today, dueTime: '', plan: '', priority: 'normal', minutes: null, createdAt: 1 },
+  { id: 'b', title: 'Evening', due: today, dueTime: 'evening', plan: '', priority: 'normal', minutes: null, createdAt: 2 },
+  { id: 'a', title: 'Morning', due: today, dueTime: 'morning', plan: '', priority: 'normal', minutes: null, createdAt: 3 },
+], { today, sort: 'smart' });
+assert.deepEqual(sameDayOrdered.map((t) => t.id), ['a', 'b', 'c']);
+
+// Timed Google Calendar block + midnight rollover + PATCH transition checks
+const timedTask = { id: 'timed-1', title: 'Board call', space: 'work', due: '2026-12-08', dueTime: '15:00', plan: '', priority: 'high', minutes: 45, notes: '', steps: [], completedAt: null, sample: false };
+const timedEv = buildDaylineEvent(timedTask, { timeZone: 'America/Chicago' });
+assert.ok(timedEv.start.dateTime.startsWith('2026-12-08T15:00:00'));
+assert.ok(timedEv.end.dateTime.startsWith('2026-12-08T15:45:00'));
+assert.equal(timedEv.start.timeZone, 'America/Chicago');
+assert.equal(timedEv.start.date, undefined);
+const timedPatch = gcalPatchPayload(timedEv);
+assert.equal(timedPatch.start.date, null);
+assert.equal(timedPatch.end.date, null);
+
+const lateTask = { ...timedTask, id: 'timed-late', dueTime: '23:45', minutes: 30 };
+const lateEv = buildDaylineEvent(lateTask, { timeZone: 'America/Chicago' });
+assert.ok(lateEv.start.dateTime.startsWith('2026-12-08T23:45:00'));
+assert.ok(lateEv.end.dateTime.startsWith('2026-12-09T00:15:00'));
+
+const windowTask = { ...timedTask, id: 'win-1', dueTime: 'morning' };
+const windowEv = buildDaylineEvent(windowTask);
+assert.equal(windowEv.start.date, '2026-12-08');
+assert.equal(windowEv.end.date, '2026-12-09');
+assert.ok(windowEv.description.includes('Time window: Morning'));
+const windowPatch = gcalPatchPayload(windowEv);
+assert.equal(windowPatch.start.dateTime, null);
+assert.equal(windowPatch.start.timeZone, null);
+
+const timedIcs = buildCalendarIcs([timedTask, windowTask]);
+assert.ok(timedIcs.includes('DTSTART:20261208T150000'));
+assert.ok(timedIcs.includes('DTEND:20261208T154500'));
+assert.ok(timedIcs.includes('DTSTART;VALUE=DATE:20261208'));
 assert.deepEqual(parseVoiceTasks('within the next 7 days', today, true), [
   { kind: 'update', target: '', fields: { due: '2026-12-14' } },
+]);
+assert.deepEqual(parseVoiceTasks('Pay proterty taxes End of January 2027', today, false), [
+  { kind: 'create', target: '', fields: { title: 'Pay proterty taxes', due: '2027-01-31' } },
+]);
+assert.deepEqual(parseVoiceTasks('Move it to end of January 2027', today, true), [
+  { kind: 'update', target: 'it', fields: { due: '2027-01-31', plan: '2027-01-31' } },
 ]);
 
 // Google Calendar Dayline-only sync isolation checks

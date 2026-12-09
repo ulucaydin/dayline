@@ -853,6 +853,7 @@ summary::-webkit-details-marker { display: none; }
 .meta-chip.is-overdue { color: var(--overdue); background: var(--overdue-soft); }
 .meta-chip.is-due-today { color: var(--warm); background: var(--warm-soft); }
 .meta-chip.is-high { color: var(--warm); background: var(--warm-soft); }
+.meta-chip.is-time { color: var(--green); background: var(--green-soft); }
 
 .task-trailing { display: flex; align-items: center; justify-content: flex-end; gap: 3px; }
 .row-action { width: 34px; min-height: 34px; opacity: 0.42; transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease; }
@@ -1266,6 +1267,14 @@ summary::-webkit-details-marker { display: none; }
   flex-wrap: wrap;
 }
 .task-edit-estimate-row .field { width: 124px; }
+.task-edit-time-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.task-edit-time-row .segmented-control { flex: 1 1 250px; }
+.task-edit-time-row input[type="time"] { width: 126px; flex: 0 0 auto; }
 .estimate-presets {
   display: flex;
   align-items: center;

@@ -1,5 +1,5 @@
 import {
-  dateDistance, dateText, daysFrom, localDate, nextDate, orderTasks, parseCapture, recommendationReasons, spaces,
+  dateDistance, dateText, daysFrom, dueTimeText, isClockTime, localDate, nextDate, orderTasks, parseCapture, recommendationReasons, spaces,
 } from './tasks.js';
 import { intakeProviders, recordingMinuteOptions, voiceProviders } from './voice-providers.js';
 
@@ -88,17 +88,21 @@ function scheduleBadge(task, today, view) {
     return `<span class="meta-item">${dateText(date, today)}</span>`;
   }
   const timing = (date) => dateText(date, today).replace(/^(Today|Tomorrow|Yesterday)$/, (label) => label.toLowerCase());
+  const timeSuffix = task.dueTime ? ` · ${dueTimeText(task.dueTime)}` : '';
   if (task.due) {
     if (task.due < today) {
-      return `<time class="meta-chip is-overdue" datetime="${task.due}" title="Due ${escape(task.due)}">Overdue · ${escape(dateText(task.due, today))}</time>`;
+      return `<time class="meta-chip is-overdue" datetime="${task.due}" title="Due ${escape(task.due)}">Overdue · ${escape(dateText(task.due, today))}${escape(timeSuffix)}</time>`;
     }
     if (task.due === today) {
-      return `<time class="meta-chip is-due-today" datetime="${task.due}" title="Due ${escape(task.due)}">Due today</time>`;
+      return `<time class="meta-chip is-due-today" datetime="${task.due}" title="Due ${escape(task.due)}">Due today${escape(timeSuffix)}</time>`;
     }
-    return `<time class="meta-item" datetime="${task.due}" title="Due ${escape(task.due)}">${icon('calendar-blank')} Due ${escape(timing(task.due))}</time>`;
+    return `<time class="meta-item" datetime="${task.due}" title="Due ${escape(task.due)}">${icon('calendar-blank')} Due ${escape(timing(task.due))}${escape(timeSuffix)}</time>`;
   }
   if (task.plan && view !== 'today' && view !== 'schedule') {
-    return `<span class="meta-item">${icon('calendar-blank')} ${escape(dateText(task.plan, today))}</span>`;
+    return `<span class="meta-item">${icon('calendar-blank')} ${escape(dateText(task.plan, today))}${escape(timeSuffix)}</span>`;
+  }
+  if (task.dueTime) {
+    return `<span class="meta-chip is-time">${icon('clock')} ${escape(dueTimeText(task.dueTime))}</span>`;
   }
   return '';
 }
@@ -113,12 +117,15 @@ export function quickCapturePreview(text, { today, view, activeSpace, selectedDa
     : view === 'today' && activeSpace !== 'all' ? activeSpace : 'inbox';
   const space = parsed.space ?? defaultSpace;
   chips.push(`<span class="preview-chip ${space}"><span class="preview-dot ${space}" aria-hidden="true"></span>${spaces[space].label}</span>`);
+  const timeTag = parsed.dueTime ? ` · ${dueTimeText(parsed.dueTime)}` : '';
   if (parsed.due) {
-    chips.push(`<span class="preview-chip">${icon('calendar-blank')} Due ${escape(dateText(parsed.due, today))}</span>`);
+    chips.push(`<span class="preview-chip">${icon('calendar-blank')} Due ${escape(dateText(parsed.due, today))}${escape(timeTag)}</span>`);
   } else if (view === 'calendar' && selectedDate) {
-    chips.push(`<span class="preview-chip">${icon('calendar-blank')} ${escape(dateText(selectedDate, today))}</span>`);
+    chips.push(`<span class="preview-chip">${icon('calendar-blank')} ${escape(dateText(selectedDate, today))}${escape(timeTag)}</span>`);
   } else if (view === 'today') {
-    chips.push(`<span class="preview-chip">${icon('sun')} Today</span>`);
+    chips.push(`<span class="preview-chip">${icon('sun')} Today${escape(timeTag)}</span>`);
+  } else if (parsed.dueTime) {
+    chips.push(`<span class="preview-chip">${icon('clock')} ${escape(dueTimeText(parsed.dueTime))}</span>`);
   }
   if (parsed.priority === 'high') chips.push(`<span class="preview-chip is-high">${icon('flag')} High</span>`);
   else if (parsed.priority === 'low') chips.push(`<span class="preview-chip">Low</span>`);
@@ -318,7 +325,8 @@ function heroCard(task, { today, energy, count, session, firstTask }) {
       <h2 id="focus-suggestion"><button class="hero-title-button" data-action="edit" data-id="${escape(task.id)}">${escape(task.title)}</button></h2>
       <div class="hero-meta">
         <span>${icon(spaces[task.space].icon)} ${spaces[task.space].label}</span>
-        ${task.minutes ? `<span>${icon('clock')} ${task.minutes} min</span>` : ''}
+        ${task.dueTime ? `<span>${icon('clock')} ${escape(dueTimeText(task.dueTime))}</span>` : ''}
+        ${task.minutes ? `<span>${icon('timer')} ${task.minutes} min</span>` : ''}
         ${reasons.map((reason) => `<span class="hero-reason">${reason}</span>`).join('')}
       </div>
       ${step ? `<p class="hero-step"><strong>First step</strong> <span>${escape(step.title)}</span></p>` : ''}
@@ -438,7 +446,8 @@ export function calendarPage(state, { today, selectedDate, calendarMonth, gcal }
     const overdueCount = dayTasks.filter((t) => t.due && t.due < today).length;
     const pills = dayTasks.slice(0, 2).map((task) => {
       const overdue = task.due && task.due < today;
-      return `<span class="cal-pill ${overdue ? 'is-overdue' : task.space}">${escape(task.title)}</span>`;
+      const prefix = task.dueTime && isClockTime(task.dueTime) ? `${dueTimeText(task.dueTime, { compact: true })} ` : '';
+      return `<span class="cal-pill ${overdue ? 'is-overdue' : task.space}">${escape(prefix + task.title)}</span>`;
     }).join('');
     const more = dayTasks.length > 2 ? `<span class="cal-more">+${dayTasks.length - 2}</span>` : '';
     const dots = dayTasks.slice(0, 4).map((task) => {
@@ -665,10 +674,10 @@ export function dialogHeading(id, title, subtitle = '') {
 }
 
 export function taskFormValues(task) {
-  const { title, space, priority, plan, due, minutes, notes, steps } = task;
+  const { title, space, priority, plan, due, dueTime, minutes, notes, steps } = task;
   const lines = (value) => value.replace(/\r\n?/g, '\n');
   return {
-    title: lines(title), space, priority, plan, due, minutes: String(minutes ?? ''),
+    title: lines(title), space, priority, plan, due, dueTime: dueTime || '', minutes: String(minutes ?? ''),
     notes: lines(notes), stepTitles: lines(steps.map((step) => step.title).join('\n')),
   };
 }
@@ -717,6 +726,20 @@ export function taskDialogContent(task, values) {
       ${dateField('plan', 'Planned')}
       ${dateField('due', 'Due')}
     </div>
+    <div class="field">
+      <div class="field-label-row">
+        <label for="task-edit-clock">Time of day</label>
+        <span class="field-help">Exact time creates a timed Google Calendar block</span>
+      </div>
+      <input type="hidden" name="dueTime" value="${escape(values.dueTime)}" />
+      <div class="task-edit-time-row">
+        <div class="segmented-control" role="group" aria-label="Time window" data-field-group="dueTime">
+          ${[['', 'Any'], ['morning', 'Morning'], ['afternoon', 'Afternoon'], ['evening', 'Evening'], ['eod', 'EOD']].map(([value, text]) =>
+            `<button type="button" class="segmented-btn" data-action="set-field-choice" data-field="dueTime" data-value="${value}" aria-pressed="${values.dueTime === value}">${text}</button>`).join('')}
+        </div>
+        <input id="task-edit-clock" type="time" value="${isClockTime(values.dueTime) ? escape(values.dueTime) : ''}" aria-label="Exact clock time" />
+      </div>
+    </div>
     <label class="field">Notes
       <textarea name="notes" rows="2" maxlength="1800" placeholder="Links, context, or key points…">${escape(values.notes)}</textarea>
     </label>
@@ -741,7 +764,7 @@ export function taskDialogContent(task, values) {
 export function voiceResults(entries, choice, today) {
   const meta = (task) => [
     spaces[task.space].label,
-    task.due ? `Due ${dateText(task.due, today)}` : task.plan && dateText(task.plan, today),
+    task.due ? `Due ${dateText(task.due, today)}${task.dueTime ? ` · ${dueTimeText(task.dueTime)}` : ''}` : task.plan && dateText(task.plan, today),
     task.priority === 'high' && 'High',
     task.completedAt && 'Completed',
   ].filter(Boolean).map(escape).join(' · ');

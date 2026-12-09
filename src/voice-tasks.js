@@ -1,4 +1,4 @@
-import { dateValue, parseCapture } from './tasks.js';
+import { dateValue, dueTimeValue, parseCapture } from './tasks.js';
 
 export const maxVoiceActions = 8;
 export const shortVoiceText = 1_200;
@@ -26,9 +26,10 @@ function spaceValue(text) {
   return ['work', 'personal', 'inbox'].includes(value) ? value : '';
 }
 
-function dateFromSpeech(text, today) {
+function scheduleFromSpeech(text, today) {
   const parsed = parseCapture(`Task due ${clean(text)}`, today);
-  if (parsed.title === 'Task') return parsed.due;
+  if (parsed.title !== 'Task' || !parsed.due) return null;
+  return { due: parsed.due, ...(parsed.dueTime ? { dueTime: parsed.dueTime } : {}) };
 }
 
 function estimateFromSpeech(text) {
@@ -68,7 +69,10 @@ function readChange(raw, today, selected) {
   if ((match = text.match(/^(?:set|change)\s+(?:(?:the|its)\s+)?(due date|deadline|priority|space|title|name|estimate|duration)(?:\s+(?:of|for|on)\s+(.+?))?\s+to\s+(.+)$/i))) {
     const [field, target, value] = match.slice(1);
     const name = field.toLowerCase();
-    if (name === 'due date' || name === 'deadline') return fieldEntry(target ?? '', 'due', dateFromSpeech(value, today));
+    if (name === 'due date' || name === 'deadline') {
+      const sched = scheduleFromSpeech(value, today);
+      return sched ? { target: clean(target ?? ''), fields: sched } : null;
+    }
     if (name === 'priority') return fieldEntry(target ?? '', 'priority', priorityValue(value) || undefined);
     if (name === 'space') return fieldEntry(target ?? '', 'space', spaceValue(value) || undefined);
     if (name === 'estimate' || name === 'duration') return fieldEntry(target ?? '', 'minutes', estimateFromSpeech(value));
@@ -79,17 +83,21 @@ function readChange(raw, today, selected) {
     const update = /^update$/i.test(verb) && /^to$/i.test(connector);
     const space = spaceValue(value);
     if (space && (update || /^(move|put|change)$/i.test(verb))) return fieldEntry(target, 'space', space);
-    const date = dateFromSpeech(value, today);
-    if (date && update) return fieldEntry(target, 'due', date);
-    if (date && (selected || isVoiceReference(target)) && /^(plan|schedule)$/i.test(verb)) return fieldEntry(target, 'plan', date);
-    if (date && /^(move|change|reschedule|postpone)$/i.test(verb)) return { target: clean(target), fields: { due: date, plan: date } };
+    const sched = scheduleFromSpeech(value, today);
+    if (sched && update) return { target: clean(target), fields: sched };
+    if (sched && (selected || isVoiceReference(target)) && /^(plan|schedule)$/i.test(verb)) {
+      return { target: clean(target), fields: { plan: sched.due, ...(sched.dueTime ? { dueTime: sched.dueTime } : {}) } };
+    }
+    if (sched && /^(move|change|reschedule|postpone)$/i.test(verb)) {
+      return { target: clean(target), fields: { due: sched.due, plan: sched.due, ...(sched.dueTime ? { dueTime: sched.dueTime } : {}) } };
+    }
     if (selected && isVoiceReference(target) && /^change$/i.test(verb) && /^to$/i.test(connector)) return fieldEntry(target, 'title', clean(value));
   }
   if ((match = text.match(/^make\s+(.+?)\s+(?:a\s+)?(high(?: priority)?|low(?: priority)?|normal(?: priority)?|urgent|important|no rush)$/i))) {
     return fieldEntry(match[1], 'priority', priorityValue(match[2]));
   }
   if ((match = text.match(/^(?:clear|remove)\s+(?:the\s+)?(?:due date|deadline)(?:\s+(?:of|for|from)\s+(.+))?$/i))) {
-    return fieldEntry(match[1] ?? '', 'due', '');
+    return { target: clean(match[1] ?? ''), fields: { due: '', dueTime: '' } };
   }
   if (!selected) return null;
 
@@ -195,6 +203,7 @@ export function normalizeVoiceActions(raw, selected) {
     for (const name of ['due', 'plan']) {
       if (input[name] === '' || dateValue(input[name])) fields[name] = input[name];
     }
+    if (input.dueTime === '' || dueTimeValue(input.dueTime)) fields.dueTime = dueTimeValue(input.dueTime);
     if (['work', 'personal', 'inbox'].includes(input.space)) fields.space = input.space;
     if (['high', 'normal', 'low'].includes(input.priority)) fields.priority = input.priority;
     if (Number.isInteger(input.minutes) && input.minutes >= 0 && input.minutes <= 480) fields.minutes = input.minutes;
