@@ -4,10 +4,13 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
-target="${DAYLINE_DEPLOY_TARGET:-uluc@100.119.188.21:/home/uluc/dayline/}"
-server_host="${DAYLINE_SERVER_HOST:-uluc@100.119.188.21}"
-server_dir="${DAYLINE_SERVER_DIR:-/home/uluc/dayline-server/}"
-live_url="${DAYLINE_LIVE_URL:-https://uluc.tailccfe47.ts.net/dayline/}"
+if [[ -f "$root/.env.deploy.local" ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  source "$root/.env.deploy.local"
+  set +a
+fi
+
 stamp_file="$root/.git/dayline-deployed.sha"
 
 source_fingerprint() {
@@ -40,6 +43,11 @@ if [[ "${1:-}" == "--fingerprint" ]]; then
   exit 0
 fi
 
+target="${DAYLINE_DEPLOY_TARGET:?Set DAYLINE_DEPLOY_TARGET in .env.deploy.local or environment}"
+live_url="${DAYLINE_LIVE_URL:?Set DAYLINE_LIVE_URL in .env.deploy.local or environment}"
+server_host="${DAYLINE_SERVER_HOST:-}"
+server_dir="${DAYLINE_SERVER_DIR:-}"
+
 echo "==> Running unit tests..."
 npm test
 
@@ -51,17 +59,18 @@ rsync -az --delete \
   -e "ssh -o BatchMode=yes -o ConnectTimeout=6" \
   "$root/dist/client/" "$target"
 
-if [[ -f "$root/server/dayline_api.py" ]]; then
+if [[ -f "$root/server/dayline_api.py" && -n "$server_host" && -n "$server_dir" ]]; then
   echo "==> Syncing API server to ${server_host}:${server_dir}..."
   rsync -az \
     -e "ssh -o BatchMode=yes -o ConnectTimeout=6" \
     "$root/server/dayline_api.py" "$root/server/dayline-api.service" "$root/server/test_dayline_api.py" \
     "${server_host}:${server_dir}"
-  ssh -o BatchMode=yes -o ConnectTimeout=6 "$server_host" '
+  ssh -o BatchMode=yes -o ConnectTimeout=6 "$server_host" bash -s -- "${server_dir%/}" <<'EOF'
     set -euo pipefail
-    python3 -m unittest discover -s /home/uluc/dayline-server -p "test_*.py"
+    srv_dir="$1"
+    python3 -m unittest discover -s "$srv_dir" -p "test_*.py"
     mkdir -p "$HOME/.config/systemd/user"
-    cp /home/uluc/dayline-server/dayline-api.service "$HOME/.config/systemd/user/dayline-api.service"
+    cp "$srv_dir/dayline-api.service" "$HOME/.config/systemd/user/dayline-api.service"
     systemctl --user daemon-reload
     systemctl --user enable --now dayline-api.service
     systemctl --user restart dayline-api.service
@@ -73,7 +82,7 @@ if [[ -f "$root/server/dayline_api.py" ]]; then
     done
     echo "ERROR: dayline-api health check failed on 127.0.0.1:8742" >&2
     exit 1
-  '
+EOF
 fi
 
 local_version="$(grep -oE "version = '[0-9a-f]+'" "$root/dist/client/sw.js" | head -n 1 || true)"
@@ -84,7 +93,7 @@ if [[ -n "$local_version" && "$local_version" != "$remote_version" ]]; then
   exit 1
 fi
 
-if [[ -f "$root/server/dayline_api.py" ]]; then
+if [[ -f "$root/server/dayline_api.py" && -n "$server_host" && -n "$server_dir" ]]; then
   if ! curl -fsS --max-time 8 "${live_url}api/health" | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; then
     echo "ERROR: Live API health check failed at ${live_url}api/health" >&2
     exit 1
