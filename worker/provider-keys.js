@@ -1,7 +1,7 @@
 import { base64, json, readJson, sameOrigin } from './provider-api.js';
 
 const runtimeNames = { openai: 'OPENAI_API_KEY', gemini: 'GEMINI_API_KEY', opus: 'ANTHROPIC_API_KEY' };
-const ownKeyProviders = ['openai', 'gemini'];
+const ownKeyProviders = ['openai', 'gemini', 'opus'];
 const encode = new TextEncoder();
 const decode = new TextDecoder();
 

@@ -83,7 +83,7 @@ export async function handleDictation(request, env) {
     const key = await captureKey(env, owner, provider);
     if (!key) return json({ error: 'Connect this provider first.' }, 503);
     const type = request.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
-    if (type === 'multipart/form-data' && Object.hasOwn(models, provider)) {
+    if (type === 'multipart/form-data' && ['openai', 'gemini'].includes(provider)) {
       const recording = await readRecording(request);
       if (!recording) return json({ error: 'Send a short WAV recording and valid date.' }, 400);
       return json(await interpretRecording(provider, recording, key, request.signal));

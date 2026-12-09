@@ -1,0 +1,183 @@
+import assert from 'node:assert/strict';
+import {
+  buildCalendarIcs, buildDaylineEvent, computeIncrementalPlan, computeSyncPlan,
+  createOrReviveDaylineEvent, daylineEventId, gcalFetch, isDaylineManagedEvent,
+} from '../src/google-calendar.js';
+import { parseCapture } from '../src/tasks.js';
+import { intakeProviders, voiceProviders } from '../src/voice-providers.js';
+import { parseVoiceTasks } from '../src/voice-tasks.js';
+
+const today = '2026-12-07'; // Monday
+
+const captureCases = [
+  ['sign up for the trump account within the next 7 days', { title: 'sign up for the trump account', due: '2026-12-14' }],
+  ['sign up for the trump account within 7 days', { title: 'sign up for the trump account', due: '2026-12-14' }],
+  ['sign up for the trump account within next 7 days', { title: 'sign up for the trump account', due: '2026-12-14' }],
+  ['sign up for the trump account in the next 7 days', { title: 'sign up for the trump account', due: '2026-12-14' }],
+  ['sign up for the trump account within the next seven days', { title: 'sign up for the trump account', due: '2026-12-14' }],
+  ['sign up for the trump account within the next week', { title: 'sign up for the trump account', due: '2026-12-14' }],
+  ['sign up for the trump account within a week', { title: 'sign up for the trump account', due: '2026-12-14' }],
+  ['sign up for the trump account within the next 2 weeks', { title: 'sign up for the trump account', due: '2026-12-21' }],
+  ['sign up for the trump account due within the next 7 days', { title: 'sign up for the trump account', due: '2026-12-14' }],
+  ['Within the next 7 days: sign up for the trump account', { title: 'sign up for the trump account', due: '2026-12-14' }],
+  ['renew passport within the next month', { title: 'renew passport', due: '2027-01-07' }],
+  ['renew passport in 2 months', { title: 'renew passport', due: '2027-02-07' }],
+  ['Bartley presentation updates by tomorrow evening', { title: 'Bartley presentation updates', due: '2026-12-08' }],
+  ['Bartley presentation updates by tomorrow morning', { title: 'Bartley presentation updates', due: '2026-12-08' }],
+  ['Bartley presentation updates tomorrow afternoon', { title: 'Bartley presentation updates', due: '2026-12-08' }],
+  ['Bartley presentation updates by tomorrow in the evening', { title: 'Bartley presentation updates', due: '2026-12-08' }],
+  ['Bartley presentation updates by tomorrow at 5pm', { title: 'Bartley presentation updates', due: '2026-12-08' }],
+  ['Bartley presentation updates by tomorrow evening #work p1 20m', { title: 'Bartley presentation updates', due: '2026-12-08', space: 'work', priority: 'high', minutes: 20 }],
+  ['Bartley presentation updates by Friday morning', { title: 'Bartley presentation updates', due: '2026-12-11' }],
+  ['Bartley presentation updates by end of day Friday', { title: 'Bartley presentation updates', due: '2026-12-11' }],
+  ['Bartley presentation updates by EOD tomorrow', { title: 'Bartley presentation updates', due: '2026-12-08' }],
+  ['Bartley presentation updates first thing tomorrow', { title: 'Bartley presentation updates', due: '2026-12-08' }],
+  ['Bartley presentation updates by EOD', { title: 'Bartley presentation updates', due: '2026-12-07' }],
+  ['Bartley presentation updates this evening', { title: 'Bartley presentation updates', due: '2026-12-07' }],
+  ['Tomorrow morning: Bartley presentation updates', { title: 'Bartley presentation updates', due: '2026-12-08' }],
+  ['Fix the card by next Tuesday. It’s an important item.', { title: 'Fix the car', due: '2026-12-15', priority: 'high' }],
+  // Negative checks (no false dates)
+  ['Prepare morning standup notes', { title: 'Prepare morning standup notes' }],
+  ['Fix night mode contrast', { title: 'Fix night mode contrast' }],
+  ['Evening reading list', { title: 'Evening reading list' }],
+];
+
+for (const [input, expected] of captureCases) {
+  assert.deepEqual(parseCapture(input, today), expected, `parseCapture failed on: ${input}`);
+}
+
+assert.deepEqual(parseCapture('file taxes within a month', '2026-01-31'), { title: 'file taxes', due: '2026-02-28' });
+
+// Voice capture and update checks
+assert.deepEqual(parseVoiceTasks('sign up for the trump account within the next 7 days', today, false), [
+  { kind: 'create', target: '', fields: { title: 'Sign up for the trump account', due: '2026-12-14' } },
+]);
+assert.deepEqual(parseVoiceTasks('Bartley presentation updates by tomorrow evening', today, false), [
+  { kind: 'create', target: '', fields: { title: 'Bartley presentation updates', due: '2026-12-08' } },
+]);
+assert.deepEqual(parseVoiceTasks('Move Bartley presentation updates to tomorrow morning', today, false), [
+  { kind: 'update', target: 'Bartley presentation updates', fields: { due: '2026-12-08', plan: '2026-12-08' } },
+]);
+assert.deepEqual(parseVoiceTasks('within the next 7 days', today, true), [
+  { kind: 'update', target: '', fields: { due: '2026-12-14' } },
+]);
+
+// Google Calendar Dayline-only sync isolation checks
+const tasks = [
+  { id: 't1', title: 'Board deck', space: 'work', due: '2026-12-10', plan: '', priority: 'high', minutes: 30, notes: 'Q4 metrics', steps: [{ id: 's1', title: 'Draft slides', done: false }], completedAt: null, sample: false },
+  { id: 't2', title: 'Book flight', space: 'personal', due: '2026-12-14', plan: '', priority: 'normal', minutes: 10, notes: '', steps: [], completedAt: null, sample: false },
+  { id: 't3', title: 'Done task', space: 'work', due: '2026-12-08', plan: '', priority: 'normal', minutes: null, notes: '', steps: [], completedAt: 1700000000000, sample: false },
+  { id: 't4', title: 'Undated inbox item', space: 'inbox', due: '', plan: '', priority: 'normal', minutes: null, notes: '', steps: [], completedAt: null, sample: false },
+  { id: 't5', title: 'Sample task', space: 'work', due: '2026-12-09', plan: '', priority: 'normal', minutes: null, notes: '', steps: [], completedAt: null, sample: true },
+];
+
+const existingT1 = { id: 'gcal-1', ...buildDaylineEvent(tasks[0], { deviceId: 'dev-mac' }) };
+const outdatedT2 = { id: 'gcal-2', ...buildDaylineEvent({ ...tasks[1], title: 'Old flight title' }, { deviceId: 'dev-mac' }) };
+const orphanedDayline = { id: 'gcal-orphan', ...buildDaylineEvent({ id: 'deleted-task', title: 'Deleted', space: 'work', due: '2026-12-12', plan: '', priority: 'normal', steps: [], completedAt: null }, { deviceId: 'dev-mac' }) };
+const otherDeviceDayline = { id: 'gcal-pixel', ...buildDaylineEvent({ id: 'pixel-only-task', title: 'Pixel task', space: 'personal', due: '2026-12-16', plan: '', priority: 'normal', steps: [], completedAt: null }, { deviceId: 'dev-pixel' }) };
+const completedDayline = { id: 'gcal-done', ...buildDaylineEvent({ ...tasks[2], completedAt: null }, { deviceId: 'dev-mac' }) };
+const nonDaylineMeeting = { id: 'gcal-meeting', summary: '1:1 with VP Eng', start: { dateTime: '2026-12-10T10:00:00Z' }, end: { dateTime: '2026-12-10T10:30:00Z' } };
+const nonDaylineAllDay = { id: 'gcal-pto', summary: 'Family holiday', start: { date: '2026-12-14' }, end: { date: '2026-12-15' }, extendedProperties: { private: { otherApp: 'true' } } };
+const partialSpoof = { id: 'gcal-spoof', summary: 'Other', extendedProperties: { private: { daylineManaged: 'true' } } };
+
+assert.equal(isDaylineManagedEvent(nonDaylineMeeting), false);
+assert.equal(isDaylineManagedEvent(nonDaylineAllDay), false);
+assert.equal(isDaylineManagedEvent(partialSpoof), false);
+assert.equal(isDaylineManagedEvent(existingT1), true);
+
+const remoteEvents = [existingT1, outdatedT2, orphanedDayline, otherDeviceDayline, completedDayline, nonDaylineMeeting, nonDaylineAllDay, partialSpoof];
+const plan = computeSyncPlan(tasks, remoteEvents, { keepCompleted: false, deviceId: 'dev-mac' });
+assert.equal(plan.ignoredNonDayline, 3);
+assert.equal(plan.ignoredOtherDevice, 1);
+assert.equal(plan.unchanged, 1);
+assert.equal(plan.toCreate.length, 0);
+assert.equal(plan.toUpdate.length, 1);
+assert.equal(plan.toUpdate[0].event.id, 'gcal-2');
+assert.deepEqual(plan.toDelete.map((e) => e.id).sort(), ['gcal-done', 'gcal-orphan']);
+
+const touchedIds = new Set([...plan.toUpdate.map((u) => u.event.id), ...plan.toDelete.map((d) => d.id)]);
+assert.equal(touchedIds.has('gcal-meeting'), false);
+assert.equal(touchedIds.has('gcal-pto'), false);
+assert.equal(touchedIds.has('gcal-spoof'), false);
+assert.equal(touchedIds.has('gcal-pixel'), false);
+
+const planKeep = computeSyncPlan(tasks, remoteEvents, { keepCompleted: true, deviceId: 'dev-mac' });
+assert.equal(planKeep.toUpdate.find((u) => u.taskId === 't3')?.payload.summary, '✓ Done task');
+
+// Deterministic base32hex event IDs (Google Calendar v3 requires [0-9a-v]{5,1024})
+for (const sampleId of ['t1', '550e8400-e29b-41d4-a716-446655440000', 'x'.repeat(100)]) {
+  const eid = daylineEventId(sampleId);
+  assert.match(eid, /^[0-9a-v]{5,1024}$/, `Invalid Google Calendar event id: ${eid}`);
+  assert.equal(eid, daylineEventId(sampleId));
+}
+
+// Fast incremental cache diff
+const t1Payload = buildDaylineEvent(tasks[0], { deviceId: 'dev-mac' });
+const cache = {
+  t1: { eventId: 'gcal-1', hash: t1Payload.extendedProperties.private.daylineHash, date: '2026-12-10', summary: t1Payload.summary },
+  t2: { eventId: 'gcal-2', hash: 'stale-hash', date: '2026-12-14', summary: 'Old flight title' },
+  deleted: { eventId: 'gcal-orphan', hash: 'abc', date: '2026-12-12', summary: 'Deleted' },
+};
+const inc = computeIncrementalPlan(tasks, cache, { keepCompleted: false, deviceId: 'dev-mac' });
+assert.equal(inc.unchanged, 1);
+assert.equal(inc.toCreate.length, 0);
+assert.equal(inc.toUpdate.length, 1);
+assert.equal(inc.toUpdate[0].eventId, 'gcal-2');
+assert.equal(inc.toDelete.length, 1);
+assert.equal(inc.toDelete[0].eventId, 'gcal-orphan');
+
+// Retry backoff on 429 & 503
+let retryAttempts = 0;
+const retryResult = await gcalFetch('https://example.test/events', {}, {
+  sleepImpl: async () => {},
+  fetchImpl: async () => {
+    retryAttempts += 1;
+    if (retryAttempts === 1) return { status: 429, ok: false, headers: new Headers({ 'Retry-After': '1' }), json: async () => ({}) };
+    if (retryAttempts === 2) return { status: 503, ok: false, headers: new Headers(), json: async () => ({}) };
+    return { status: 200, ok: true, headers: new Headers(), json: async () => ({ id: 'ok-1' }) };
+  },
+});
+assert.equal(retryAttempts, 3);
+assert.equal(retryResult.id, 'ok-1');
+
+// Idempotent 409 recovery: revives Dayline-owned cancelled event via PATCH
+const calls = [];
+const revived = await createOrReviveDaylineEvent('https://example.test/events', 't1', t1Payload, {
+  sleepImpl: async () => {},
+  fetchImpl: async (url, init) => {
+    calls.push({ method: init.method || 'GET', url, body: init.body ? JSON.parse(init.body) : null });
+    if (init.method === 'POST') return { status: 409, ok: false, headers: new Headers(), json: async () => ({ error: { message: 'Already exists' } }) };
+    if (!init.method) return { status: 200, ok: true, headers: new Headers(), json: async () => ({ id: daylineEventId('t1'), status: 'cancelled', ...t1Payload }) };
+    return { status: 200, ok: true, headers: new Headers(), json: async () => ({ id: daylineEventId('t1'), status: 'confirmed' }) };
+  },
+});
+assert.equal(revived.status, 'confirmed');
+assert.deepEqual(calls.map((c) => c.method), ['POST', 'GET', 'PATCH']);
+assert.equal(calls[2].body.status, 'confirmed');
+
+// Idempotent 409 safety: NEVER patches a non-Dayline event; creates with server ID instead
+const safeCalls = [];
+await createOrReviveDaylineEvent('https://example.test/events', 't2', buildDaylineEvent(tasks[1], { deviceId: 'dev-mac' }), {
+  sleepImpl: async () => {},
+  fetchImpl: async (url, init) => {
+    safeCalls.push({ method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null });
+    if (safeCalls.length === 1) return { status: 409, ok: false, headers: new Headers(), json: async () => ({}) };
+    if (safeCalls.length === 2) return { status: 200, ok: true, headers: new Headers(), json: async () => ({ id: daylineEventId('t2'), summary: 'Unrelated meeting' }) };
+    return { status: 200, ok: true, headers: new Headers(), json: async () => ({ id: 'server-assigned-id' }) };
+  },
+});
+assert.deepEqual(safeCalls.map((c) => c.method), ['POST', 'GET', 'POST']);
+assert.equal(safeCalls[2].body.id, undefined);
+
+const ics = buildCalendarIcs(tasks, { keepCompleted: false });
+assert.ok(ics.includes('UID:dayline-t1@dayline.app'));
+assert.ok(!ics.includes('UID:dayline-t5@dayline.app'));
+assert.ok(ics.includes('TRANSP:TRANSPARENT'));
+
+// Verify all 3 cloud providers (OpenAI, Gemini, Claude Opus) are registered for both voice and intake
+for (const provider of ['device', 'openai', 'gemini', 'opus']) {
+  assert.ok(Object.hasOwn(voiceProviders, provider), `Missing voice provider: ${provider}`);
+  assert.ok(Object.hasOwn(intakeProviders, provider), `Missing intake provider: ${provider}`);
+}
+
+console.log(`Dayline tests passed (${captureCases.length + 15} parser, provider & Google Calendar reliability checks).`);

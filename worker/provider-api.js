@@ -3,6 +3,7 @@ const headers = { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options'
 export const models = {
   openai: { transcriber: 'gpt-transcribe', parser: 'gpt-6-luna', audioParser: 'gpt-audio-1.5' },
   gemini: { transcriber: 'gemini-3.5-transcribe', parser: 'gemini-4-hydrogen' },
+  opus: { parser: 'claude-opus-5-5' },
 };
 
 export function json(data, status = 200) {

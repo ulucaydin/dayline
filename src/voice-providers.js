@@ -8,6 +8,7 @@ export const voiceProviders = {
 export const intakeProviders = {
   device: { label: 'On this device', description: 'Understands task requests on this device.' },
   openai: { label: voiceProviders.openai.label, description: 'Sends your spoken request to OpenAI to understand what to add or change.' },
+  opus: { label: voiceProviders.opus.label, description: 'Sends your spoken request to Claude Opus to understand what to add or change.' },
   gemini: { label: voiceProviders.gemini.label, description: 'Sends your spoken request to Google to understand what to add or change.' },
 };
 

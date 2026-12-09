@@ -5,15 +5,20 @@ import { getCaptureAvailability, updateCaptureKey } from './capture-api.js';
 import { createVoiceControls } from './dictation.js';
 import { intakeProviders, recordingMinuteOptions, voiceProviders } from './voice-providers.js';
 import {
-  initialState, isToday, isWorkspaceChange, localDate, makeBackup, makeTask, mergeTasks,
-  newId, normalizeTask, orderTasks, parseBackup, readState, sampleTasks, saveState,
+  daysFrom, initialState, isToday, isWorkspaceChange, localDate, makeBackup, makeTask, mergeTasks,
+  newId, normalizeTask, orderTasks, parseBackup, parseCapture, readState, sampleTasks, saveState,
 } from './tasks.js';
 import { isVoiceReference, matchVoiceTasks, parseVoiceTasks } from './voice-tasks.js';
 import { applyTaskSync, newSyncState, trackTaskChanges } from './task-sync-state.js';
 import { startTaskSync, syncMessages } from './task-sync.js';
 import {
-  collectionPage, focusContent, icon, installContent, moreContent, navigation,
-  pageHeading, pages, searchResults, settingsContent, taskDialogContent, taskFormValues, todayPage, voiceResults,
+  buildCalendarIcs, connectGcal, disconnectGcal, disconnectServerGcal, exchangeServerGcalCode,
+  fetchServerGcalStatus, isGcalConnected, readGcalConfig, requestGcalAuthCode, saveGcalConfig,
+  saveServerGcalConfig, syncTasksToGoogleCalendar, triggerServerGcalSync,
+} from './google-calendar.js';
+import {
+  calendarPage, collectionPage, focusContent, gcalDialogContent, icon, installContent, moreContent, navigation,
+  pageHeading, pages, quickCapturePreview, searchResults, settingsContent, taskDialogContent, taskFormValues, todayPage, voiceResults,
 } from './views.js';
 
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -24,6 +29,7 @@ const editor = $('#editor');
 const search = $('#search');
 const focus = $('#focus');
 const settings = $('#settings');
+const gcalDialog = $('#gcal');
 const mobileMore = $('#mobile-more');
 const install = $('#install');
 const local = initialState();
@@ -34,11 +40,21 @@ const withTaskSync = (workspace) => workspace.sync ? workspace : { ...workspace,
 let state = withTaskSync(local.state);
 let canSave = state === local.state ? local.saved : saveState(state);
 let today = localDate();
+let calendarDate = today;
+let calendarMonth = today.slice(0, 7);
+let gcalConfig = readGcalConfig();
+let gcalServer = null;
+let gcalSyncing = false;
+let gcalResyncQueued = false;
+let gcalError = '';
+let gcalAutoTimer;
+let gcalStatusPollTimer;
 let view = readView();
 let sort = 'smart';
 let activeSpace = 'all';
 let suggestionId = null;
 let expanded = false;
+let upcomingExpanded = false;
 let installPrompt;
 let undoAction;
 let toastTimeout;
@@ -62,8 +78,10 @@ const voice = createVoiceControls(() => ({
   date: today,
 }), finishVoice);
 
+const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 const shortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K';
 $('#search-shortcut').textContent = shortcut;
+if (isStandalone()) $('#sidebar-install')?.setAttribute('hidden', '');
 
 function readView() {
   const hash = location.hash.slice(1);
@@ -114,9 +132,319 @@ function closeDialog() {
   $('dialog[open]')?.close();
 }
 
+function paintQuickCapturePreview() {
+  const input = $('#quick-capture-input', main);
+  const preview = $('#quick-capture-preview', main);
+  if (!input || !preview) return;
+  const hasText = Boolean(input.value.trim());
+  const submit = $('#quick-capture-submit', main);
+  const kbd = $('.capture-kbd', main);
+  if (submit) submit.hidden = !hasText;
+  if (kbd) kbd.hidden = hasText;
+  markUp(preview, quickCapturePreview(input.value, { today, view, activeSpace, selectedDate: calendarDate }));
+}
+
+function shiftMonth(ym, delta) {
+  const [y, m] = ym.split('-').map(Number);
+  return localDate(new Date(y, m - 1 + delta, 1, 12)).slice(0, 7);
+}
+
+function activeGcalConfig() {
+  if (gcalServer?.available) {
+    return {
+      clientId: gcalServer.clientId || gcalConfig.clientId,
+      calendarId: gcalServer.calendarId || gcalConfig.calendarId || 'primary',
+      autoSync: gcalServer.clientId ? gcalServer.autoSync : true,
+      keepCompleted: gcalServer.clientId ? gcalServer.keepCompleted : gcalConfig.keepCompleted,
+      lastSyncedAt: gcalServer.lastSyncedAt,
+      lastSummary: gcalServer.lastSummary,
+    };
+  }
+  return gcalConfig;
+}
+
+function gcalRuntime() {
+  if (gcalServer?.available) {
+    return {
+      serverMode: true,
+      configured: Boolean(gcalServer.configured),
+      hasSecret: Boolean(gcalServer.hasSecret),
+      connected: Boolean(gcalServer.connected),
+      syncing: gcalSyncing,
+      dirty: false,
+      autoSync: Boolean(gcalServer.autoSync),
+      error: gcalError || gcalServer.lastError || '',
+      lastSyncedAt: gcalServer.lastSyncedAt,
+      lastSummary: gcalServer.lastSummary,
+    };
+  }
+  return {
+    serverMode: false,
+    configured: Boolean(gcalConfig.clientId),
+    hasSecret: false,
+    connected: isGcalConnected(),
+    syncing: gcalSyncing,
+    dirty: gcalConfig.dirty,
+    autoSync: gcalConfig.autoSync,
+    error: gcalError,
+    lastSyncedAt: gcalConfig.lastSyncedAt,
+    lastSummary: gcalConfig.lastSummary,
+  };
+}
+
+function paintGcalAlert() {
+  const runtime = gcalRuntime();
+  const needsAttention = !runtime.syncing && (
+    Boolean(runtime.error)
+    || (runtime.configured && !runtime.connected && (runtime.dirty || runtime.serverMode))
+  );
+  const desktopBtn = $('.gcal-alert-pill');
+  const mobileBtn = $('.mobile-gcal-alert');
+  if (desktopBtn) {
+    desktopBtn.hidden = !needsAttention;
+    const text = $('.gcal-alert-text', desktopBtn);
+    if (text) text.textContent = runtime.error ? 'Calendar error' : 'Reconnect Calendar';
+  }
+  if (mobileBtn) mobileBtn.hidden = !needsAttention;
+}
+
+async function refreshGcalServerStatus() {
+  const status = await fetchServerGcalStatus();
+  if (status?.available) {
+    gcalServer = status;
+    if (!status.lastError) gcalError = '';
+    paintGcalAlert();
+    paintGcalDialog();
+    if (view === 'calendar') renderWorkspace();
+  }
+  return status;
+}
+
+function paintGcalDialog() {
+  if (!gcalDialog.open) return;
+  gcalDialog.innerHTML = gcalDialogContent(activeGcalConfig(), gcalRuntime(), location.origin);
+}
+
+async function openGcalDialog() {
+  gcalConfig = readGcalConfig();
+  openDialog(gcalDialog, gcalDialogContent(activeGcalConfig(), gcalRuntime(), location.origin));
+  await refreshGcalServerStatus();
+}
+
+async function saveGcalForm(form, { silent = false } = {}) {
+  const data = new FormData(form);
+  const clientId = String(data.get('clientId') ?? '').trim();
+  const clientSecret = String(data.get('clientSecret') ?? '').trim();
+  const calendarId = String(data.get('calendarId') ?? '').trim() || 'primary';
+  const autoSync = data.get('autoSync') === 'on';
+  const keepCompleted = data.get('keepCompleted') === 'on';
+
+  if (gcalServer?.available) {
+    gcalSyncing = true;
+    gcalError = '';
+    paintGcalDialog();
+    try {
+      gcalServer = await saveServerGcalConfig({
+        clientId,
+        ...(clientSecret ? { clientSecret } : {}),
+        calendarId,
+        autoSync,
+        keepCompleted,
+      });
+      gcalConfig = saveGcalConfig({ clientId, calendarId, autoSync, keepCompleted, dirty: false });
+      if (!silent) notify('Google Calendar settings saved on server.');
+    } catch (error) {
+      gcalError = error instanceof Error ? error.message : 'Could not save Google Calendar settings.';
+      if (!silent) notify(gcalError);
+    } finally {
+      gcalSyncing = false;
+      paintGcalAlert();
+      paintGcalDialog();
+      renderWorkspace();
+    }
+    return;
+  }
+
+  const keepChanged = keepCompleted !== gcalConfig.keepCompleted;
+  gcalConfig = saveGcalConfig({
+    clientId,
+    calendarId,
+    autoSync,
+    keepCompleted,
+    ...(keepChanged ? { dirty: true, lastFullSyncAt: null } : {}),
+  });
+  gcalError = '';
+  paintGcalAlert();
+  paintGcalDialog();
+  renderWorkspace();
+  if (!silent) notify('Google Calendar settings saved.');
+  if (gcalConfig.autoSync && gcalConfig.dirty && isGcalConnected() && navigator.onLine) {
+    scheduleGcalAutoSync(500);
+  }
+}
+
+async function runGcalSync({ interactive = true, forceFull = false } = {}) {
+  if (gcalServer?.available) {
+    if (gcalSyncing) return;
+    gcalSyncing = true;
+    gcalError = '';
+    paintGcalDialog();
+    renderWorkspace();
+    try {
+      queueSync?.(0);
+      const result = await triggerServerGcalSync();
+      if (result.status) gcalServer = result.status;
+      if (interactive) notify(`Google Calendar synced: ${result.summary}.`);
+    } catch (error) {
+      gcalError = error instanceof Error ? error.message : 'Google Calendar sync failed.';
+      await refreshGcalServerStatus();
+      if (interactive) notify(gcalError);
+    } finally {
+      gcalSyncing = false;
+      paintGcalAlert();
+      paintGcalDialog();
+      renderWorkspace();
+    }
+    return;
+  }
+
+  if (gcalSyncing) {
+    gcalResyncQueued = true;
+    return;
+  }
+  gcalSyncing = true;
+  gcalResyncQueued = false;
+  gcalError = '';
+  paintGcalDialog();
+  renderWorkspace();
+  try {
+    const result = await syncTasksToGoogleCalendar(state.tasks, { interactive, forceFull });
+    gcalConfig = result.config;
+    if (interactive) notify(`Google Calendar synced: ${result.summary}.`);
+  } catch (error) {
+    gcalError = error instanceof Error ? error.message : 'Google Calendar sync failed.';
+    if (gcalConfig.clientId) gcalConfig = saveGcalConfig({ dirty: true });
+    if (interactive) notify(gcalError);
+  } finally {
+    gcalSyncing = false;
+    const followUp = gcalResyncQueued;
+    gcalResyncQueued = false;
+    if (followUp && gcalConfig.clientId) {
+      gcalConfig = saveGcalConfig({ dirty: true });
+    }
+    paintGcalAlert();
+    paintGcalDialog();
+    renderWorkspace();
+    if (followUp && gcalConfig.autoSync && isGcalConnected() && navigator.onLine) {
+      window.clearTimeout(gcalAutoTimer);
+      gcalAutoTimer = window.setTimeout(() => runGcalSync({ interactive: false }), 400);
+    }
+  }
+}
+
+async function handleGcalConnect() {
+  const form = $('#gcal-settings-form', gcalDialog);
+  if (form) await saveGcalForm(form, { silent: true });
+
+  if (gcalServer?.available) {
+    if (!gcalServer.clientId || !gcalServer.hasSecret) {
+      gcalError = 'Save both Client ID and Client Secret first.';
+      paintGcalDialog();
+      return;
+    }
+    gcalSyncing = true;
+    gcalError = '';
+    paintGcalDialog();
+    try {
+      const code = await requestGcalAuthCode(gcalServer.clientId);
+      queueSync?.(0);
+      const result = await exchangeServerGcalCode(code);
+      if (result.status) gcalServer = result.status;
+      notify(`Google Calendar connected & synced: ${result.summary}.`);
+    } catch (error) {
+      gcalError = error instanceof Error ? error.message : 'Could not connect to Google Calendar.';
+      notify(gcalError);
+    } finally {
+      gcalSyncing = false;
+      paintGcalAlert();
+      paintGcalDialog();
+      renderWorkspace();
+    }
+    return;
+  }
+
+  if (!gcalConfig.clientId) {
+    gcalError = 'Enter your Google OAuth Client ID first.';
+    paintGcalDialog();
+    return;
+  }
+  gcalSyncing = true;
+  gcalError = '';
+  paintGcalDialog();
+  try {
+    await connectGcal(gcalConfig.clientId, { prompt: 'consent' });
+  } catch (error) {
+    gcalError = error instanceof Error ? error.message : 'Could not connect to Google Calendar.';
+    gcalSyncing = false;
+    paintGcalAlert();
+    paintGcalDialog();
+    notify(gcalError);
+    return;
+  }
+  gcalSyncing = false;
+  await runGcalSync({ interactive: true, forceFull: true });
+}
+
+function scheduleGcalAutoSync(delay = 2_500) {
+  if (gcalServer?.available) {
+    if (gcalServer.connected && gcalServer.autoSync) {
+      window.clearTimeout(gcalStatusPollTimer);
+      gcalStatusPollTimer = window.setTimeout(() => { refreshGcalServerStatus(); }, 3_500);
+    }
+    return;
+  }
+  if (!gcalConfig.clientId) return;
+  if (!gcalConfig.dirty) {
+    gcalConfig = saveGcalConfig({ dirty: true });
+  }
+  if (gcalSyncing) {
+    gcalResyncQueued = true;
+    return;
+  }
+  if (!gcalConfig.autoSync || !isGcalConnected() || !navigator.onLine) {
+    paintGcalAlert();
+    paintGcalDialog();
+    if (view === 'calendar') renderWorkspace();
+    return;
+  }
+  window.clearTimeout(gcalAutoTimer);
+  gcalAutoTimer = window.setTimeout(() => runGcalSync({ interactive: false }), delay);
+}
+
+function exportCalendarIcs() {
+  const ics = buildCalendarIcs(state.tasks, { keepCompleted: gcalConfig.keepCompleted });
+  const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `dayline-${today}.ics`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1_000);
+  notify('Calendar (.ics) exported.');
+}
+
 function renderWorkspace({ restore = true } = {}) {
   const active = document.activeElement;
   const activeKey = focusKey(active);
+  const existingInput = $('#quick-capture-input', main);
+  const draftCapture = existingInput ? {
+    value: existingInput.value,
+    focused: active === existingInput,
+    start: existingInput.selectionStart,
+    end: existingInput.selectionEnd,
+  } : null;
 
   const nav = navigation(view, state.tasks);
   markUp($('#desktop-nav'), nav.desktop);
@@ -125,18 +453,32 @@ function renderWorkspace({ restore = true } = {}) {
   document.title = `${pages[view].label} · Dayline`;
 
   markUp(main, view === 'today'
-    ? todayPage(state, { today, activeSpace, sort, suggestionId, expanded })
-    : collectionPage(state, { view, today, sort }));
+    ? todayPage(state, { today, activeSpace, sort, suggestionId, expanded, upcomingExpanded })
+    : view === 'calendar'
+      ? calendarPage(state, { today, selectedDate: calendarDate, calendarMonth, gcal: gcalRuntime() })
+      : collectionPage(state, { view, today, sort }));
 
+  const nextInput = $('#quick-capture-input', main);
+  if (draftCapture?.value && nextInput) {
+    nextInput.value = draftCapture.value;
+    if (draftCapture.focused && restore && !$('dialog[open]')) {
+      nextInput.focus({ preventScroll: true });
+      if (draftCapture.start !== null && draftCapture.end !== null) {
+        nextInput.setSelectionRange(draftCapture.start, draftCapture.end);
+      }
+    }
+  }
+  paintQuickCapturePreview();
   paintVoiceResults();
   if (restore && active && !active.isConnected && !$('dialog[open]')) {
-    const fallback = active.dataset.action === 'check' ? $('.task-check input', main) ?? $('#voice-main', main) : null;
+    const fallback = active.dataset.action === 'check' ? $('.task-check input', main) ?? $('#quick-capture-input', main) : null;
     (visibleElement(activeKey) ?? fallback ?? $('#page-title'))?.focus({ preventScroll: true });
   }
   if (search.open) paintSearch();
   if (editor.open) paintTaskDetails();
   if (focus.open && state.session) paintFocusTask();
   paintTimer();
+  paintGcalAlert();
   voice.paint();
 }
 
@@ -153,7 +495,12 @@ function commit(update, fromSync = false) {
   const lostStorage = canSave && !saved;
   canSave = saved;
   renderWorkspace();
-  if (!fromSync && next.sync !== latest.sync) queueSync?.(0);
+  if (!fromSync && next.sync !== latest.sync) {
+    queueSync?.(0);
+    scheduleGcalAutoSync();
+  } else if (fromSync && next.tasks !== latest.tasks && !gcalServer?.available) {
+    scheduleGcalAutoSync();
+  }
   if (lostStorage) notify('Device storage is full or unavailable. Export your tasks to keep a copy.', { persistent: true });
 }
 
@@ -241,7 +588,7 @@ function paintCaptureSettings() {
     $(`#${id}-help`).textContent = current !== 'device' && !providers?.[current]
       ? 'Provider unavailable. Dayline can capture on this device.' : choices[current].description;
   }
-  if (state.voiceProvider === state.intakeProvider && providers?.[state.voiceProvider]) {
+  if (['openai', 'gemini'].includes(state.voiceProvider) && state.voiceProvider === state.intakeProvider && providers?.[state.voiceProvider]) {
     $('#voice-provider-help').textContent = `Uses ${voiceProviders[state.voiceProvider].label} to transcribe and interpret a recording in one request.`;
   }
 
@@ -324,6 +671,12 @@ function paintTaskDetails(refresh = []) {
     const untouched = input.value === savedTaskFields[name] && !input.validity.badInput;
     if ((refresh.includes(name) || untouched) && (input.value !== value || input.validity.badInput)) input.value = value;
   }
+  for (const group of $$('[data-field-group]', form)) {
+    const currentVal = form.elements.namedItem(group.dataset.fieldGroup)?.value;
+    for (const btn of $$('.segmented-btn', group)) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.value === currentVal));
+    }
+  }
   savedTaskFields = values;
   $('#task-completed', form).hidden = !task.completedAt;
   const done = task.steps.filter((step) => step.done).length;
@@ -393,7 +746,7 @@ function saveTaskEdit(form) {
 function speakInWorkspace() {
   $('#voice-main', main)?.scrollIntoView({ block: 'nearest' });
   voice.toggle('workspace', {
-    plan: view === 'today' ? today : '',
+    plan: view === 'today' ? today : view === 'calendar' ? calendarDate : '',
     space: view === 'work' || view === 'personal' ? view : view === 'today' && activeSpace !== 'all' ? activeSpace : 'inbox',
   });
 }
@@ -550,6 +903,66 @@ function toggleTask(id, done) {
   });
 }
 
+function submitQuickCapture(form) {
+  const input = form.elements.text;
+  const raw = input.value.trim();
+  if (!raw) return;
+  const parsed = parseCapture(raw, today);
+  if (!parsed.title) return;
+  const defaultSpace = view === 'work' || view === 'personal'
+    ? view
+    : view === 'today' && activeSpace !== 'all' ? activeSpace : 'inbox';
+  let due = parsed.due ?? '';
+  let plan = parsed.due && parsed.due > today ? '' : (view === 'today' ? today : '');
+  if (view === 'calendar' && !due) {
+    due = calendarDate;
+    plan = calendarDate === today ? today : '';
+  }
+  const task = makeTask({ space: defaultSpace, ...parsed, due, plan });
+  input.value = '';
+  commit((current) => ({ ...current, tasks: [...current.tasks, task] }));
+  if (view === 'today' && isToday(task, today) && activeSpace !== 'all' && activeSpace !== task.space) {
+    activeSpace = 'all';
+    renderWorkspace();
+  }
+  paintQuickCapturePreview();
+  notify(`Added “${task.title}”.`, {
+    undo: () => commit((current) => ({ ...current, tasks: current.tasks.filter((item) => item.id !== task.id) })),
+  });
+}
+
+function deferTask(id) {
+  const tomorrow = daysFrom(today, 1);
+  const { before, after } = updateTask(id, (task) => ({
+    ...task,
+    plan: tomorrow,
+    due: task.due && task.due <= today ? tomorrow : task.due,
+  }));
+  if (!after) return;
+  if (suggestionId === id) suggestionId = null;
+  notify('Moved to tomorrow.', {
+    undo: () => updateTask(id, (task) => task.updatedAt === after.updatedAt ? before : task),
+  });
+}
+
+function addFocusStep(form) {
+  if (!state.session) return;
+  const input = form.elements.step;
+  const title = input.value.trim().slice(0, 140);
+  if (!title) return;
+  const task = getTask(state.session.taskId);
+  if (!task || task.steps.length >= 20) {
+    notify('Tasks can have up to 20 steps.');
+    return;
+  }
+  input.value = '';
+  updateTask(task.id, (current) => ({
+    ...current,
+    steps: [...current.steps, { id: newId(), title, done: false }],
+  }));
+  $('#focus-add-step input', focus)?.focus({ preventScroll: true });
+}
+
 function planTask(id, plan) {
   const { before, after } = updateTask(id, (task) => ({ ...task, plan }));
   if (!after) return;
@@ -622,6 +1035,15 @@ function paintTimer() {
   }
   const clock = $('#focus-timer');
   if (clock && clock.textContent !== value) clock.textContent = value;
+  const pct = session.duration ? Math.max(0, Math.min(100, (timeLeft / session.duration) * 100)) : 0;
+  const fill = $('#focus-progress-fill', focus);
+  if (fill) fill.style.width = `${pct}%`;
+  const bar = $('.focus-progress', focus);
+  if (bar) bar.setAttribute('aria-valuenow', String(Math.round(pct)));
+  const currentMinutes = Math.round(session.duration / 60_000);
+  for (const pill of $$('.preset-pill', focus)) {
+    pill.setAttribute('aria-pressed', String(Number(pill.dataset.minutes) === currentMinutes));
+  }
   const toggle = $('[data-action="timer-toggle"]', focus);
   if (toggle) markUp(toggle, running ? `${icon('pause')} Pause` : timeLeft ? `${icon('play')} Resume` : `${icon('arrow-clockwise')} Restart`);
 }
@@ -632,7 +1054,9 @@ function paintFocusTask() {
   if (focusTaskKey === key) return;
   focusTaskKey = key;
   const target = focusKey(document.activeElement);
-  focus.innerHTML = focusContent(task, state.session, timeText(remaining(state.session)));
+  const timeLeft = remaining(state.session);
+  const pct = state.session.duration ? Math.max(0, Math.min(100, (timeLeft / state.session.duration) * 100)) : 0;
+  focus.innerHTML = focusContent(task, state.session, timeText(timeLeft), pct);
   const previous = target && $(target, focus);
   previous?.focus?.({ preventScroll: true });
 }
@@ -676,6 +1100,21 @@ function setDuration(duration) {
   }));
 }
 
+function extendTimer(minutes = 5) {
+  const extra = minutes * 60_000;
+  changeTimer((session) => {
+    const timeLeft = remaining(session);
+    const nextRemaining = Math.min(3_600_000, timeLeft + extra);
+    const nextDuration = Math.min(3_600_000, Math.max(session.duration, nextRemaining));
+    return {
+      ...session,
+      duration: nextDuration,
+      remaining: nextRemaining,
+      endAt: session.endAt && timeLeft ? Date.now() + nextRemaining : null,
+    };
+  });
+}
+
 function tick() {
   const now = Date.now();
   const date = localDate(new Date(now));
@@ -705,7 +1144,7 @@ async function showInstall() {
       // The custom instructions also work when the browser dismisses its prompt.
     }
   }
-  const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+  const standalone = isStandalone();
   openDialog(install, installContent(standalone));
 }
 
@@ -749,12 +1188,51 @@ const actions = {
   'remove-capture-key': (button) => saveCaptureKey(button.form, true),
   edit: (button) => openTask(button.dataset.id),
   'discard-task-edits': resetTaskEdit,
+  'set-field-choice': (button) => {
+    const form = $('#task-edit-form', editor);
+    if (!form) return;
+    const { field, value } = button.dataset;
+    form.elements[field].value = value;
+    for (const sibling of $$(`[data-field-group="${field}"] .segmented-btn`, form)) {
+      sibling.setAttribute('aria-pressed', String(sibling.dataset.value === value));
+    }
+    paintTaskEditActions(form);
+  },
+  'set-field-minutes': (button) => {
+    const form = $('#task-edit-form', editor);
+    if (!form) return;
+    form.elements.minutes.value = button.dataset.minutes;
+    paintTaskEditActions(form);
+  },
+  'set-field-date': (button) => {
+    const form = $('#task-edit-form', editor);
+    if (!form) return;
+    const offset = button.dataset.offset;
+    form.elements[button.dataset.field].value = offset === '' ? '' : daysFrom(today, Number(offset));
+    paintTaskEditActions(form);
+  },
+  'delete-open-task': () => {
+    const id = openedTaskId;
+    if (!id) return;
+    closeDialog();
+    deleteTask(id);
+  },
+  'focus-open-task': () => {
+    const id = openedTaskId;
+    if (id) openFocus(id);
+  },
+  'complete-suggested': (button) => toggleTask(button.dataset.id, true),
   plan: (button) => planTask(button.dataset.id, today),
   unplan: (button) => planTask(button.dataset.id, ''),
+  defer: (button) => deferTask(button.dataset.id),
   delete: (button) => deleteTask(button.dataset.id),
   filter: (button) => {
     activeSpace = button.dataset.value;
     suggestionId = null;
+    renderWorkspace();
+  },
+  sort: (button) => {
+    sort = button.dataset.value;
     renderWorkspace();
   },
   energy: (button) => {
@@ -762,9 +1240,13 @@ const actions = {
     suggestionId = null;
     commit((current) => ({ ...current, energy }));
   },
+  'energy-toggle': () => {
+    suggestionId = null;
+    commit((current) => ({ ...current, energy: current.energy === 'light' ? 'any' : 'light' }));
+  },
   another: pickAnother,
   search: openSearch,
-  more: () => openDialog(mobileMore, moreContent(view)),
+  more: () => openDialog(mobileMore, moreContent(view, isStandalone())),
   settings: openSettings,
   install: showInstall,
   close: closeDialog,
@@ -774,12 +1256,69 @@ const actions = {
     closeDialog();
     toggleTask(button.dataset.id, true);
   },
+  'focus-defer': (button) => {
+    const id = button.dataset.id;
+    commit((current) => current.session?.taskId === id ? { ...current, session: null } : current);
+    closeDialog();
+    deferTask(id);
+  },
   'timer-toggle': toggleTimer,
   'timer-reset': () => state.session && setDuration(state.session.duration),
+  'timer-preset': (button) => state.session && setDuration(Number(button.dataset.minutes) * 60_000),
+  'timer-extend': () => state.session && extendTimer(5),
   'show-examples': () => commit((current) => current.tasks.length ? current : { ...current, tasks: sampleTasks(today) }),
   'remove-examples': clearSamples,
   'dismiss-toast': dismissToast,
   'mobile-route': closeDialog,
+  'cal-prev': () => {
+    calendarMonth = shiftMonth(calendarMonth, -1);
+    calendarDate = calendarMonth === today.slice(0, 7) ? today : `${calendarMonth}-01`;
+    renderWorkspace();
+  },
+  'cal-next': () => {
+    calendarMonth = shiftMonth(calendarMonth, 1);
+    calendarDate = calendarMonth === today.slice(0, 7) ? today : `${calendarMonth}-01`;
+    renderWorkspace();
+  },
+  'cal-today': () => {
+    calendarMonth = today.slice(0, 7);
+    calendarDate = today;
+    renderWorkspace();
+  },
+  'cal-select': (button) => {
+    calendarDate = button.dataset.date;
+    calendarMonth = calendarDate.slice(0, 7);
+    renderWorkspace();
+  },
+  'gcal-open': openGcalDialog,
+  'gcal-connect': handleGcalConnect,
+  'gcal-sync': () => runGcalSync({ interactive: true, forceFull: true }),
+  'gcal-disconnect': async () => {
+    if (gcalServer?.available) {
+      try {
+        gcalServer = await disconnectServerGcal();
+      } catch (error) {
+        notify(error instanceof Error ? error.message : 'Could not disconnect Google Calendar.');
+        return;
+      }
+    } else {
+      disconnectGcal();
+    }
+    gcalError = '';
+    paintGcalAlert();
+    paintGcalDialog();
+    renderWorkspace();
+    notify('Disconnected from Google Calendar.');
+  },
+  'gcal-export-ics': exportCalendarIcs,
+  'gcal-copy-origin': async (button) => {
+    try {
+      await navigator.clipboard.writeText(button.dataset.origin);
+      notify('Origin copied to clipboard.');
+    } catch {
+      notify('Copy the origin text manually.');
+    }
+  },
   export: exportTasks,
   import: () => $('#backup-file').click(),
   undo: () => {
@@ -792,20 +1331,29 @@ const actions = {
 
 document.addEventListener('click', (event) => {
   const trigger = event.target.closest('button[data-action], a[data-action]');
-  const menu = event.target.closest('.task-menu');
-  for (const item of $$('.task-menu[open]')) {
-    if (item !== menu || trigger) item.open = false;
+  const popover = event.target.closest('.popover');
+  for (const item of $$('.popover[open]')) {
+    if (item !== popover || trigger) item.open = false;
   }
   if (trigger) {
+    if (popover?.classList.contains('task-menu')) $('summary', popover).focus();
     const action = actions[trigger.dataset.action];
-    if (menu) $('summary', menu).focus();
     action?.(trigger);
   }
 });
 
 document.addEventListener('submit', (event) => {
   const form = event.target;
-  if (form.hasAttribute('data-capture-key')) {
+  if (form.id === 'quick-capture-form') {
+    event.preventDefault();
+    submitQuickCapture(form);
+  } else if (form.id === 'focus-add-step') {
+    event.preventDefault();
+    addFocusStep(form);
+  } else if (form.id === 'gcal-settings-form') {
+    event.preventDefault();
+    saveGcalForm(form);
+  } else if (form.hasAttribute('data-capture-key')) {
     event.preventDefault();
     saveCaptureKey(form);
   } else if (form.id === 'task-edit-form') {
@@ -845,6 +1393,7 @@ document.addEventListener('change', (event) => {
 
 document.addEventListener('input', (event) => {
   if (event.target.id === 'search-query') paintSearch();
+  if (event.target.id === 'quick-capture-input') paintQuickCapturePreview();
   const form = event.target.form;
   if (form?.id === 'task-edit-form') {
     $('#task-edit-error', form).textContent = '';
@@ -862,17 +1411,24 @@ document.addEventListener('keydown', (event) => {
       return;
     }
     if (voice.cancel()) event.preventDefault();
-    const menu = $('.task-menu[open]');
-    if (menu) {
-      menu.open = false;
-      $('summary', menu).focus();
+    const popover = $('.popover[open]');
+    if (popover) {
+      popover.open = false;
+      $('summary', popover).focus();
     }
   }
+  const typing = Boolean(event.target.closest('input, select, textarea, [contenteditable]'));
   if (event.key.toLowerCase() === 'k' && (event.metaKey || event.ctrlKey) && !open) {
     event.preventDefault();
     openSearch();
-  } else if (event.key.toLowerCase() === 'n' && !event.repeat && !event.metaKey && !event.ctrlKey && !event.altKey && !open
-    && !event.target.closest('input, select, textarea, [contenteditable]')) {
+  } else if (event.key === '/' && !event.metaKey && !event.ctrlKey && !event.altKey && !open && !typing) {
+    const input = $('#quick-capture-input', main);
+    if (input) {
+      event.preventDefault();
+      input.scrollIntoView({ block: 'nearest' });
+      input.focus();
+    }
+  } else if (event.key.toLowerCase() === 'n' && !event.repeat && !event.metaKey && !event.ctrlKey && !event.altKey && !open && !typing) {
     event.preventDefault();
     speakInWorkspace();
   } else if (event.key === 'Enter' && event.target.id === 'search-query') {
@@ -918,7 +1474,9 @@ for (const dialog of $$('dialog')) {
 }
 
 main.addEventListener('toggle', (event) => {
-  if (event.target.classList.contains('completed-today') && event.target.isConnected) expanded = event.target.open;
+  if (!event.target.isConnected) return;
+  if (event.target.classList.contains('completed-today')) expanded = event.target.open;
+  else if (event.target.classList.contains('upcoming-drawer')) upcomingExpanded = event.target.open;
 }, true);
 $('#backup-file').addEventListener('change', importTasks);
 $('.skip-link').addEventListener('click', (event) => {
@@ -958,14 +1516,30 @@ window.addEventListener('beforeinstallprompt', (event) => {
 });
 window.addEventListener('appinstalled', () => {
   installPrompt = undefined;
+  $('#sidebar-install')?.setAttribute('hidden', '');
   notify('Dayline installed.');
 });
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) tick();
+  if (!document.hidden) {
+    tick();
+    refreshGcalServerStatus();
+    gcalConfig = readGcalConfig();
+    if (!gcalServer?.available && gcalConfig.autoSync && gcalConfig.dirty && isGcalConnected() && navigator.onLine) {
+      scheduleGcalAutoSync(500);
+    }
+  }
+});
+window.addEventListener('online', () => {
+  refreshGcalServerStatus();
+  gcalConfig = readGcalConfig();
+  if (!gcalServer?.available && gcalConfig.autoSync && gcalConfig.dirty && isGcalConnected()) {
+    scheduleGcalAutoSync(500);
+  }
 });
 window.addEventListener('pagehide', () => voice.cancel());
 
 renderWorkspace();
+refreshGcalServerStatus();
 if (import.meta.env.PROD) {
   queueSync = startTaskSync({
     read: () => state.sync,

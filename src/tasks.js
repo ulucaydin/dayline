@@ -23,6 +23,14 @@ export function daysFrom(date, offset) {
   return localDate(shifted);
 }
 
+function monthsFrom(date, offset) {
+  const [year, month, dayOfMonth] = date.split('-').map(Number);
+  const target = new Date(year, month - 1 + offset, 1, 12);
+  const lastDay = new Date(target.getFullYear(), target.getMonth() + 1, 0, 12).getDate();
+  target.setDate(Math.min(dayOfMonth, lastDay));
+  return localDate(target);
+}
+
 export function dateDistance(from, to) {
   return (Date.parse(to) - Date.parse(from)) / day;
 }
@@ -69,26 +77,46 @@ const weekday = String.raw`(?:next\s+|this\s+)?(?:mon(?:day)?|tue(?:s(?:day)?)?|
 const month = String.raw`(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?`;
 const monthDay = String.raw`\d{1,2}(?:st|nd|rd|th)?`;
 const monthDate = String.raw`(?:${month}\s+${monthDay}|${monthDay}\s+${month})(?:,?\s+\d{4})?`;
-const relativeDate = String.raw`in\s+(?:\d{1,3}|${quantities.join('|')})\s+(?:days?|weeks?)`;
-const datePhrase = String.raw`day after tomorrow|tomorrow|today|tonight|${relativeDate}|${weekday}|\d{4}-\d{2}-\d{2}|${monthDate}`;
+const relativeQuantity = String.raw`(?:\d{1,3}|${quantities.join('|')})`;
+const relativeUnit = String.raw`(?:days?|weeks?|months?)`;
+const relativeDate = String.raw`(?:in|within)\s+(?:(?:the\s+)?next\s+(?:${relativeQuantity}\s+)?${relativeUnit}|${relativeQuantity}\s+${relativeUnit})`;
+const timeOfDay = String.raw`morning|afternoon|evening|night|noon|midnight|eod|cob|end\s+of\s+(?:the\s+)?day`;
+const clockTime = String.raw`(?:at\s+)?(?:\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)|\d{1,2}:\d{2})`;
+const dayLead = String.raw`(?:(?:end\s+of\s+(?:the\s+)?day|eod|cob|first\s+thing)\s+(?:on\s+)?)`;
+const dayQualifier = String.raw`(?:(?:\s+(?:in\s+the|at|by))?\s+(?:${timeOfDay})|\s+${clockTime})`;
+const coreDay = String.raw`day after tomorrow|tomorrow|today|${weekday}|\d{4}-\d{2}-\d{2}|${monthDate}`;
+const todayPhrase = String.raw`tonight|this\s+(?:morning|afternoon|evening)|end\s+of\s+(?:the\s+)?day|eod|cob`;
+const datePhrase = String.raw`${dayLead}?(?:${coreDay})(?:${dayQualifier})?|${todayPhrase}|${relativeDate}`;
+const standaloneToday = new RegExp(String.raw`^(?:${todayPhrase})$`, 'i');
+const stripDayLead = new RegExp(String.raw`^${dayLead}`, 'i');
+const stripDayQualifier = new RegExp(String.raw`${dayQualifier}$`, 'i');
 const deadlineCue = String.raw`by|before|on|for|no later than|(?:(?:it['’]s|it is|this is)\s+)?due(?:\s+(?:by|on))?|(?:the\s+)?deadline(?:\s+is)?`;
 const priorityPhrase = String.raw`not\s+(?:important|urgent)|no\s+rush|low\s+priority|normal\s+priority|(?:high|top)\s+priority|important|urgent|asap`;
 const captureTail = (phrase) => new RegExp(String.raw`(?:\s*[,;.!?—]\s+|\s*[,;]\s*|\s+)(?:${phrase})\s*[.!?]*$`, 'i');
-const shorthandTail = captureTail(String.raw`(#work|#personal|#inbox|!high|!low|!normal|\d{1,3}m)`);
+const shorthandTail = captureTail(String.raw`(#work|#personal|#inbox|!high|!low|!normal|p[123]|\d{1,3}m)`);
 const priorityTail = captureTail(String.raw`(?:and\s+)?(?:(?:it['’]s|it is|this (?:task |item )?is|mark (?:it|this) as)\s+(?:(?:an?|the)\s+)?(?:(?:very|really)\s+)?(${priorityPhrase})(?:\s+(?:item|task|one))?|priority(?:\s*:\s*|\s+)(high|normal|low)|(${priorityPhrase}))`);
 const dateTail = captureTail(String.raw`(?:(${deadlineCue})(?:\s*:\s*|\s+))?(${datePhrase})`);
 const spaceTail = captureTail(String.raw`(?:(?:it['’]s|it is|this is)\s+)?(?:for|in|under)\s+(?:my\s+)?(work|personal|inbox)(?:\s+(?:space|list))?`);
 const capturePrefix = new RegExp(String.raw`^(?:(work|personal|inbox)\s*:|(${priorityPhrase})\s*:|(?:(by|before|due|on|no later than)\s+)?(${datePhrase})\s*[,;:])\s*`, 'i');
 
 function captureDate(phrase, today) {
-  const words = phrase.toLowerCase().replace(/[.,]/g, '').split(/\s+/);
+  const normalized = phrase.trim().replace(/[.,]/g, '').replace(/\s+/g, ' ');
+  if (standaloneToday.test(normalized)) return today;
+  const cleaned = normalized.replace(stripDayLead, '').replace(stripDayQualifier, '').trim();
+  const words = cleaned.toLowerCase().split(/\s+/);
   const date = words.join(' ');
   if (date === 'today' || date === 'tonight') return today;
   if (date === 'tomorrow') return daysFrom(today, 1);
   if (date === 'day after tomorrow') return daysFrom(today, 2);
-  if (words[0] === 'in') {
-    const count = /^\d/.test(words[1]) ? Number(words[1]) : words[1] === 'a' ? 1 : quantities.indexOf(words[1]);
-    return daysFrom(today, count * (words[2].startsWith('week') ? 7 : 1));
+  if (words[0] === 'in' || words[0] === 'within') {
+    const unit = words.at(-1);
+    const rawCount = words.at(-2);
+    const count = /^\d+$/.test(rawCount)
+      ? Number(rawCount)
+      : rawCount === 'a' || rawCount === 'next' ? 1 : quantities.indexOf(rawCount);
+    if (count < 0) return '';
+    if (unit.startsWith('month')) return monthsFrom(today, count);
+    return daysFrom(today, count * (unit.startsWith('week') ? 7 : 1));
   }
   if (date.includes('-')) return dateValue(date);
 
@@ -128,6 +156,7 @@ function captureSuffix(title, today) {
     const token = shorthand[1].toLowerCase();
     if (token[0] === '#') return [shorthand.index, 'space', token.slice(1)];
     if (token[0] === '!') return [shorthand.index, 'priority', token.slice(1)];
+    if (token[0] === 'p') return [shorthand.index, 'priority', token === 'p1' ? 'high' : token === 'p3' ? 'low' : 'normal'];
     const minutes = parseInt(token, 10);
     return minutes >= 1 && minutes <= 480 ? [shorthand.index, 'minutes', minutes] : null;
   }

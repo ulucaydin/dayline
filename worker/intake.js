@@ -95,6 +95,25 @@ async function openaiText(input, key, signal, { prompt = instructions, format = 
     .flatMap((item) => item.content ?? []).filter((part) => part.type === 'output_text').map((part) => part.text).join('');
 }
 
+async function opusText(input, key, signal, { prompt = instructions, format = schema, tokens = 1_024 } = {}) {
+  const toolName = 'dayline_task';
+  const result = await providerRequest(
+    'https://api.anthropic.com/v1/messages',
+    { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'Content-Type': 'application/json' },
+    JSON.stringify({
+      model: models.opus.parser,
+      max_tokens: tokens,
+      system: prompt,
+      tools: [{ name: toolName, description: 'Return the structured Dayline task response.', input_schema: format }],
+      tool_choice: { type: 'tool', name: toolName },
+      messages: [{ role: 'user', content: input }],
+    }), signal, timeout,
+  );
+  const call = result.content?.find((part) => part.type === 'tool_use' && part.name === toolName);
+  if (!call?.input) throw new Error('Claude Opus did not return a structured task.');
+  return JSON.stringify(call.input);
+}
+
 function normalizeTaskDraft(draft) {
   const title = typeof draft?.title === 'string' && draft.title.trim().replace(/\s+/gu, ' ');
   if (!title || (draft.due !== null && !dateValue(draft.due))
@@ -173,24 +192,32 @@ export async function handleIntake(request, env) {
     if (!key) return json({ error: 'Connect this provider first.' }, 503);
     if (voice) {
       const input = JSON.stringify({ local_date: date, has_selected_task: selected, speech: text });
-      const answer = provider === 'openai' ? await openaiText(input, key, request.signal, voiceText) : await geminiText({
-        model: models.gemini.parser,
-        system_instruction: voiceText.prompt,
-        input,
-        response_format: { type: 'text', mime_type: 'application/json', schema: voiceText.format },
-        generation_config: { thinking_level: 'low', max_output_tokens: 1_480 },
-      }, key, request.signal, timeout);
+      const answer = provider === 'openai'
+        ? await openaiText(input, key, request.signal, voiceText)
+        : provider === 'opus'
+          ? await opusText(input, key, request.signal, voiceText)
+          : await geminiText({
+            model: models.gemini.parser,
+            system_instruction: voiceText.prompt,
+            input,
+            response_format: { type: 'text', mime_type: 'application/json', schema: voiceText.format },
+            generation_config: { thinking_level: 'low', max_output_tokens: 1_480 },
+          }, key, request.signal, timeout);
       return json({ actions: normalizeVoiceActions(JSON.parse(answer)?.actions, selected) });
     }
     const local = parseCapture(text, date);
     const input = JSON.stringify({ local_date: date, task_text: text, local_parse: local });
-    const answer = provider === 'openai' ? await openaiText(input, key, request.signal) : await geminiText({
-      model: models.gemini.parser,
-      system_instruction: instructions,
-      input,
-      response_format: { type: 'text', mime_type: 'application/json', schema },
-      generation_config: { thinking_level: 'low', max_output_tokens: 1_024 },
-    }, key, request.signal, timeout);
+    const answer = provider === 'openai'
+      ? await openaiText(input, key, request.signal)
+      : provider === 'opus'
+        ? await opusText(input, key, request.signal)
+        : await geminiText({
+          model: models.gemini.parser,
+          system_instruction: instructions,
+          input,
+          response_format: { type: 'text', mime_type: 'application/json', schema },
+          generation_config: { thinking_level: 'low', max_output_tokens: 1_024 },
+        }, key, request.signal, timeout);
     const draft = normalizeTaskDraft(JSON.parse(answer));
     if (!draft) return json({ error: 'The model did not return a task.' }, 502);
     return json({ task: { ...draft, ...local, title: draft.title } });
