@@ -19,7 +19,7 @@ source_fingerprint() {
     const { readdirSync, readFileSync, statSync, existsSync } = require("node:fs");
     const { join } = require("node:path");
     const hash = createHash("sha256");
-    const roots = ["index.html", "package.json", "vite.config.js", "src", "public", "worker", "server", "scripts/build-voice.js", "scripts/build-worker.js"];
+    const roots = ["index.html", "package.json", "vite.config.js", "src", "public", "worker", "server", "scripts/build-voice.js", "scripts/build-worker.js", "scripts/dayline-mcp-stdio.mjs"];
     const walk = (p) => {
       if (!existsSync(p)) return;
       const st = statSync(p);
@@ -63,7 +63,7 @@ if [[ -f "$root/server/dayline_api.py" && -n "$server_host" && -n "$server_dir" 
   echo "==> Syncing API server to ${server_host}:${server_dir}..."
   rsync -az \
     -e "ssh -o BatchMode=yes -o ConnectTimeout=6" \
-    "$root/server/dayline_api.py" "$root/server/dayline-api.service" "$root/server/test_dayline_api.py" \
+    "$root/server/dayline_api.py" "$root/server/dayline_mcp.py" "$root/server/dayline-api.service" "$root/server/test_dayline_api.py" \
     "${server_host}:${server_dir}"
   ssh -o BatchMode=yes -o ConnectTimeout=6 "$server_host" bash -s -- "${server_dir%/}" <<'EOF'
     set -euo pipefail

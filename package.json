@@ -8,6 +8,7 @@
     "test": "node scripts/test.js",
     "build": "vite build && node scripts/build-worker.js",
     "deploy": "bash scripts/deploy.sh",
+    "mcp": "node scripts/dayline-mcp-stdio.mjs",
     "preview": "vite preview --host 0.0.0.0"
   },
   "dependencies": {

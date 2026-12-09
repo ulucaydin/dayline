@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   buildCalendarIcs, buildDaylineEvent, computeIncrementalPlan, computeSyncPlan,
   createOrReviveDaylineEvent, daylineEventId, gcalFetch, gcalPatchPayload, isDaylineManagedEvent,
@@ -6,6 +9,7 @@ import {
 import { dueTimeText, orderTasks, parseCapture } from '../src/tasks.js';
 import { intakeProviders, voiceProviders } from '../src/voice-providers.js';
 import { parseVoiceTasks } from '../src/voice-tasks.js';
+import { resolveMcpUrl } from './dayline-mcp-stdio.mjs';
 
 const today = '2026-12-07'; // Monday
 
@@ -45,6 +49,13 @@ const captureCases = [
   ['Pay property taxes end of January', { title: 'Pay property taxes', due: '2027-01-31' }],
   ['Pay property taxes end of February 2028', { title: 'Pay property taxes', due: '2028-02-29' }],
   ['Pay property taxes end of February 2027', { title: 'Pay property taxes', due: '2027-02-28' }],
+  ['Submit my expenses by the end of this week', { title: 'Submit my expenses', due: '2026-12-11' }],
+  ['Submit my expenses by end of week', { title: 'Submit my expenses', due: '2026-12-11' }],
+  ['Submit my expenses by the end of the week', { title: 'Submit my expenses', due: '2026-12-11' }],
+  ['Submit my expenses by EOW #work 15m', { title: 'Submit my expenses', due: '2026-12-11', space: 'work', minutes: 15 }],
+  ['Submit my expenses by the end of next week', { title: 'Submit my expenses', due: '2026-12-18' }],
+  ['Submit my expenses by the end of the day', { title: 'Submit my expenses', due: '2026-12-07', dueTime: 'eod' }],
+  ['End of this week: Submit my expenses', { title: 'Submit my expenses', due: '2026-12-11' }],
   ['Close books by end of this month', { title: 'Close books', due: '2026-12-31' }],
   ['Close books by EOM', { title: 'Close books', due: '2026-12-31' }],
   ['Finalize budget by end of next month', { title: 'Finalize budget', due: '2027-01-31' }],
@@ -65,6 +76,11 @@ for (const [input, expected] of captureCases) {
 }
 
 assert.deepEqual(parseCapture('file taxes within a month', '2026-01-31'), { title: 'file taxes', due: '2026-02-28' });
+assert.deepEqual(parseCapture('Submit my expenses by the end of this week', '2026-12-08'), { title: 'Submit my expenses', due: '2026-12-11' });
+assert.deepEqual(parseCapture('Submit my expenses by the end of this week', '2026-12-11'), { title: 'Submit my expenses', due: '2026-12-11' });
+assert.deepEqual(parseCapture('Submit my expenses by the end of this week', '2026-12-12'), { title: 'Submit my expenses', due: '2026-12-13' });
+assert.deepEqual(parseCapture('Submit my expenses by the end of the work week', '2026-12-12'), { title: 'Submit my expenses', due: '2026-12-18' });
+assert.deepEqual(parseCapture('Submit my expenses by the end of next week', '2026-12-12'), { title: 'Submit my expenses', due: '2026-12-18' });
 
 // Voice capture and update checks
 assert.deepEqual(parseVoiceTasks('sign up for the trump account within the next 7 days', today, false), [
@@ -129,6 +145,12 @@ assert.deepEqual(parseVoiceTasks('Pay proterty taxes End of January 2027', today
 ]);
 assert.deepEqual(parseVoiceTasks('Move it to end of January 2027', today, true), [
   { kind: 'update', target: 'it', fields: { due: '2027-01-31', plan: '2027-01-31' } },
+]);
+assert.deepEqual(parseVoiceTasks('Submit my expenses by the end of this week', '2026-12-08', false), [
+  { kind: 'create', target: '', fields: { title: 'Submit my expenses', due: '2026-12-11' } },
+]);
+assert.deepEqual(parseVoiceTasks('Move expenses to the end of this week', '2026-12-08', false), [
+  { kind: 'update', target: 'expenses', fields: { due: '2026-12-11', plan: '2026-12-11' } },
 ]);
 
 // Google Calendar Dayline-only sync isolation checks
@@ -249,4 +271,28 @@ for (const provider of ['device', 'openai', 'gemini', 'opus']) {
   assert.ok(Object.hasOwn(intakeProviders, provider), `Missing intake provider: ${provider}`);
 }
 
-console.log(`Dayline tests passed (${captureCases.length + 15} parser, provider & Google Calendar reliability checks).`);
+// Verify MCP stdio bridge URL resolution priority (CLI > env > .env.deploy.local > localhost)
+const tmpEnvFile = path.join(os.tmpdir(), `dayline-mcp-test-${Date.now()}.env`);
+fs.writeFileSync(tmpEnvFile, 'DAYLINE_LIVE_URL="https://example.ts.net/dayline/"\n', 'utf8');
+try {
+  assert.equal(
+    resolveMcpUrl({ argv: ['--url', 'https://override.test/mcp'], env: { DAYLINE_MCP_URL: 'https://env.test/mcp' }, envFile: tmpEnvFile }),
+    'https://override.test/mcp',
+  );
+  assert.equal(
+    resolveMcpUrl({ argv: [], env: { DAYLINE_MCP_URL: 'https://env.test/mcp' }, envFile: tmpEnvFile }),
+    'https://env.test/mcp',
+  );
+  assert.equal(
+    resolveMcpUrl({ argv: [], env: {}, envFile: tmpEnvFile }),
+    'https://example.ts.net/dayline/api/mcp',
+  );
+  assert.equal(
+    resolveMcpUrl({ argv: [], env: {}, envFile: path.join(os.tmpdir(), 'does-not-exist-dayline.env') }),
+    'http://127.0.0.1:8742/dayline/api/mcp',
+  );
+} finally {
+  fs.unlinkSync(tmpEnvFile);
+}
+
+console.log(`Dayline tests passed (${captureCases.length + 16} parser, provider, MCP & Google Calendar reliability checks).`);

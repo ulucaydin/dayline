@@ -42,6 +42,13 @@ function endOfMonth(year, monthNumber) {
   return localDate(new Date(year, monthNumber, 0, 12));
 }
 
+function endOfWeek(today, offsetWeeks = 0, { workWeek = false } = {}) {
+  const dayOfWeek = (new Date(`${today}T12:00:00`).getDay() + 6) % 7;
+  if (offsetWeeks > 0) return daysFrom(today, (4 - dayOfWeek) + offsetWeeks * 7);
+  if (dayOfWeek <= 4) return daysFrom(today, 4 - dayOfWeek);
+  return daysFrom(today, workWeek ? (4 - dayOfWeek) + 7 : 6 - dayOfWeek);
+}
+
 export function dateDistance(from, to) {
   return (Date.parse(to) - Date.parse(from)) / day;
 }
@@ -134,8 +141,8 @@ const standaloneClock = String.raw`(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\
 const dayLead = String.raw`(?:(?:end\s+of\s+(?:the\s+)?day|eod|cob|first\s+thing)\s+(?:on\s+)?)`;
 const dayQualifier = String.raw`(?:(?:\s+(?:in\s+the|at|by))?\s+(?:${timeOfDay})|\s+${clockTime})`;
 const coreDay = String.raw`day after tomorrow|tomorrow|today|${weekday}|\d{4}-\d{2}-\d{2}|${monthDate}`;
-const todayPhrase = String.raw`tonight|this\s+(?:morning|afternoon|evening)|end\s+of\s+(?:the\s+)?day|eod|cob|${standaloneClock}`;
-const periodEnd = String.raw`(?:the\s+)?end\s+of\s+(?:(?:the\s+|this\s+|next\s+)?(?:month|year)|q[1-4](?:\s+\d{4})?|${month}(?:,?\s+\d{4})?|\d{4})|eom|eoy`;
+const todayPhrase = String.raw`tonight|this\s+(?:morning|afternoon|evening)|(?:the\s+)?end\s+of\s+(?:(?:the|this)\s+)?day|(?:the\s+)?end\s+of\s+today|eod|cob|${standaloneClock}`;
+const periodEnd = String.raw`(?:the\s+)?end\s+of\s+(?:(?:the\s+|this\s+|next\s+)?(?:(?:work\s+|business\s+)?week|month|year)|q[1-4](?:\s+\d{4})?|${month}(?:,?\s+\d{4})?|\d{4})|eow|eom|eoy`;
 const datePhrase = String.raw`${periodEnd}|${dayLead}?(?:${coreDay})(?:${dayQualifier})?|${todayPhrase}|${relativeDate}`;
 const standaloneToday = new RegExp(String.raw`^(?:${todayPhrase})$`, 'i');
 const stripDayLead = new RegExp(String.raw`^${dayLead}`, 'i');
@@ -152,11 +159,16 @@ const capturePrefix = new RegExp(String.raw`^(?:(work|personal|inbox)\s*:|(${pri
 function capturePeriodEnd(normalized, today) {
   const lower = normalized.toLowerCase();
   const [currentYear, currentMonth] = today.split('-').map(Number);
+  if (lower === 'eow') return endOfWeek(today);
   if (lower === 'eom') return endOfMonth(currentYear, currentMonth);
   if (lower === 'eoy') return `${currentYear}-12-31`;
   const match = lower.match(/^(?:the\s+)?end\s+of\s+(.+)$/);
   if (!match) return '';
   const target = match[1];
+  if (/^(?:(?:the|this)\s+)?(?:(?:work|business)\s+)?week$/.test(target)) {
+    return endOfWeek(today, 0, { workWeek: /\b(?:work|business)\b/.test(target) });
+  }
+  if (/^next\s+(?:(?:work|business)\s+)?week$/.test(target)) return endOfWeek(today, 1);
   if (/^(?:(?:the|this)\s+)?month$/.test(target)) return endOfMonth(currentYear, currentMonth);
   if (target === 'next month') return endOfMonth(currentYear, currentMonth + 1);
   if (/^(?:(?:the|this)\s+)?year$/.test(target)) return `${currentYear}-12-31`;
@@ -244,7 +256,7 @@ function extractDueTime(phrase) {
   }
   if (/\bnoon\b/.test(normalized)) return '12:00';
   if (/\bmidnight\b/.test(normalized)) return '23:59';
-  if (/\b(?:eod|cob|end of (?:the )?day)\b/.test(normalized)) return 'eod';
+  if (/\b(?:eod|cob|end of (?:(?:the|this) )?day|end of today)\b/.test(normalized)) return 'eod';
   if (/\b(?:morning|first thing)\b/.test(normalized)) return 'morning';
   if (/\bafternoon\b/.test(normalized)) return 'afternoon';
   if (/\b(?:evening|tonight|night)\b/.test(normalized)) return 'evening';
