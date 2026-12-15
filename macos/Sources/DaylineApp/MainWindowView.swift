@@ -61,13 +61,18 @@ struct MainWindowView: View {
         }
         .sheet(item: $store.editingTask) { task in
             TaskEditorSheet(task: task, store: store)
+                .onExitCommand { store.editingTask = nil }
         }
         .sheet(isPresented: $store.isFocusSheetOpen) {
             FocusView(store: store)
+                .onExitCommand { store.isFocusSheetOpen = false }
         }
         .sheet(isPresented: $store.isSearchOpen) {
             SearchOverlayView(store: store)
+                .onExitCommand { store.isSearchOpen = false }
         }
+        .preferredColorScheme(.light)
+        .onChange(of: store.activeView) { _, _ in store.selectedTaskID = nil }
         .animation(.easeInOut(duration: 0.18), value: store.toastMessage)
     }
 
@@ -94,7 +99,7 @@ struct MainWindowView: View {
 
             Button(action: openQuickCapture) {
                 HStack {
-                    Label("Quick Capture", systemImage: "plus.circle.fill")
+                    Label("Speak", systemImage: "mic.fill")
                     Spacer()
                     Text("⌥Space")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
@@ -110,7 +115,14 @@ struct MainWindowView: View {
 
             VStack(spacing: 2) {
                 ForEach([SidebarView.today, .inbox, .calendar, .upcoming, .completed]) { item in
-                    sidebarRow(item)
+                    if item == .calendar {
+                        sidebarRow(item)
+                            .dropDestination(for: TaskDrag.self) { _, _ in false } isTargeted: { over in
+                                if over { store.activeView = .calendar }
+                            }
+                    } else {
+                        sidebarRow(item)
+                    }
                 }
             }
             .padding(.horizontal, 8)
@@ -420,7 +432,7 @@ struct MainWindowView: View {
 
     private func nextUpCard(_ task: DaylineTask) -> some View {
         let isFocused = store.focusSession?.taskId == task.id
-        let reasons = SmartRanker.recommendationReasons(task, today: store.today, energy: store.energy)
+        let reasons = store.nextUpContext.reasons(for: task)
 
         return VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 6) {
@@ -435,7 +447,8 @@ struct MainWindowView: View {
             .padding(.vertical, 4)
             .background(DaylineTheme.surface.opacity(0.9), in: RoundedRectangle(cornerRadius: 7))
 
-            Text(task.title)
+            Button(task.title) { store.editingTask = task }
+                .buttonStyle(.plain)
                 .font(.system(size: 20, weight: .bold))
                 .foregroundStyle(DaylineTheme.ink)
 
@@ -484,13 +497,14 @@ struct MainWindowView: View {
                 .buttonStyle(SecondaryActionButtonStyle())
 
                 Button(action: { store.skipNextUp() }) {
-                    Label("Skip", systemImage: "arrow.triangle.2.circlepath")
+                    Label("Something else", systemImage: "arrow.triangle.2.circlepath")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(DaylineTheme.mutedStrong)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 6)
                 }
                 .buttonStyle(.plain)
+                .disabled(isFocused || store.suggestionPool.count < 2)
 
                 Spacer()
             }

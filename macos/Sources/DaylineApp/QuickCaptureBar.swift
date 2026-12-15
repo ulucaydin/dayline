@@ -32,6 +32,7 @@ struct QuickCaptureBar: View {
                     .foregroundStyle(DaylineTheme.ink)
                     .focused($isFocused)
                     .onSubmit(submit)
+                    .onExitCommand { isFocused = false }
 
                 if !textBox.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Button("Add", action: submit)
@@ -39,15 +40,10 @@ struct QuickCaptureBar: View {
                         .keyboardShortcut(.return, modifiers: [])
                 }
 
-                Button(action: toggleSpeech) {
-                    HStack(spacing: 5) {
-                        Image(systemName: store.speech.isListening ? "waveform" : "mic.fill")
-                            .symbolEffect(.variableColor.iterative, isActive: store.speech.isListening)
-                        Text(store.speech.isListening ? "Stop" : (store.speech.isTranscribing ? "…" : "Speak"))
-                    }
+                Button(action: { store.openVoice?(defaultSpace, defaultDue, defaultPlan) }) {
+                    Label("Speak", systemImage: "mic.fill")
                 }
                 .buttonStyle(PrimaryActionButtonStyle(compact: true))
-                .tint(store.speech.isListening ? DaylineTheme.overdue : DaylineTheme.green)
                 .help("Dictate task (\(store.voiceProvider.label))")
             }
 
@@ -60,11 +56,6 @@ struct QuickCaptureBar: View {
                 )
             }
 
-            if !store.speech.errorMessage.isEmpty {
-                Text(store.speech.errorMessage)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(DaylineTheme.overdue)
-            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
@@ -75,29 +66,14 @@ struct QuickCaptureBar: View {
         )
         .shadow(color: .black.opacity(0.04), radius: 6, y: 2)
         .onAppear {
-            if autoFocus {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                    isFocused = true
-                }
-            }
+            DispatchQueue.main.async { isFocused = autoFocus }
         }
     }
 
     private func submit() {
-        if store.speech.isListening { store.speech.stop() }
         if let created = store.addFromCapture(textBox.value, defaultSpace: defaultSpace, defaultDue: defaultDue, defaultPlan: defaultPlan) {
             textBox.value = ""
             onSubmitted?(created)
-        }
-    }
-
-    private func toggleSpeech() {
-        if store.speech.isListening {
-            store.speech.stop()
-        } else {
-            store.speech.start(provider: store.voiceProvider, serverURL: store.serverURL) { liveText in
-                self.textBox.value = liveText
-            }
         }
     }
 }

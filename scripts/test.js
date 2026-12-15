@@ -13,6 +13,12 @@ import { resolveMcpUrl } from './dayline-mcp-stdio.mjs';
 
 const today = '2026-12-07'; // Monday
 
+// Shared voice capture contract with the Mac app.
+assert.deepEqual(parseVoiceTasks('Call Alex tomorrow. Send report Friday for work.', today, false), [
+  { kind: 'create', target: '', fields: { title: 'Call Alex', due: '2026-12-08' } },
+  { kind: 'create', target: '', fields: { title: 'Send report', due: '2026-12-11', space: 'work' } },
+]);
+
 const captureCases = [
   ['sign up for the trump account within the next 7 days', { title: 'sign up for the trump account', due: '2026-12-14' }],
   ['sign up for the trump account within 7 days', { title: 'sign up for the trump account', due: '2026-12-14' }],
@@ -295,4 +301,4 @@ try {
   fs.unlinkSync(tmpEnvFile);
 }
 
-console.log(`Dayline tests passed (${captureCases.length + 16} parser, provider, MCP & Google Calendar reliability checks).`);
+console.log(`Dayline tests passed (${captureCases.length + 17} parser, provider, MCP & Google Calendar reliability checks).`);

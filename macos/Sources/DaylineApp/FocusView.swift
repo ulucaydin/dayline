@@ -3,6 +3,7 @@ import SwiftUI
 
 struct FocusView: View {
     @Bindable var store: DaylineStore
+    @FocusState private var timerFocused: Bool
     @StateObject private var newStepTitle = StateBox("")
 
     var body: some View {
@@ -70,6 +71,10 @@ struct FocusView: View {
                                 Label(session.isRunning ? "Pause" : "Resume", systemImage: session.isRunning ? "pause.fill" : "play.fill")
                             }
                             .buttonStyle(SecondaryActionButtonStyle(compact: true))
+
+                            .focusable()
+                            .focused($timerFocused)
+                            .onAppear { DispatchQueue.main.async { timerFocused = true } }
 
                             Button("+5m") { store.extendFocus(minutes: 5) }
                                 .buttonStyle(SecondaryActionButtonStyle(compact: true))

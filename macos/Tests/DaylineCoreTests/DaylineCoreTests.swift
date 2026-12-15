@@ -133,6 +133,36 @@ struct DaylineCoreTestRunner {
             expectEqual(CaptureParser.parse(input, today: today), expected, "parse(\(input))")
         }
 
+        let spoken = "Tomorrow I need to call the dentist, finish the quarterly report before noon, and pick up groceries after work."
+        expectEqual(CaptureParser.parseVoice(spoken, today: today), [
+            ParsedCapture(title: "call the dentist", space: .personal, due: "2026-12-08"),
+            ParsedCapture(title: "finish the quarterly report", space: .work, due: "2026-12-08", dueTime: "12:00"),
+            ParsedCapture(title: "pick up groceries", space: .personal, due: "2026-12-08", dueTime: "evening")
+        ], "Spoken list with shared tomorrow and two time windows")
+        expectEqual(CaptureParser.parseVoice("Buy milk and eggs and call Alex at 3 PM", today: today), [
+            ParsedCapture(title: "Buy milk and eggs"),
+            ParsedCapture(title: "call Alex", due: today, dueTime: "15:00")
+        ], "Keep noun lists together")
+        expectEqual(CaptureParser.parseVoice("Call Alex tomorrow. Send report Friday for work.", today: today), [
+            ParsedCapture(title: "Call Alex", due: "2026-12-08"),
+            ParsedCapture(title: "Send report", space: .work, due: "2026-12-11")
+        ], "Voice sentence boundaries and independent dates")
+        expectEqual(CaptureParser.parseVoice("High priority send the proposal for 25 minutes then buy tea", today: today), [
+            ParsedCapture(title: "send the proposal", space: .work, priority: .high, minutes: 25),
+            ParsedCapture(title: "buy tea")
+        ], "Spoken priority and estimate")
+        expectEqual(CaptureParser.parseVoice("  ", today: today), [], "No task from silence")
+        let batch = VoiceResult(text: spoken).tasks(today: today, plan: today)
+        expectEqual(Set(batch.map(\.id)).count, 3, "Independent tasks from one recording")
+        expectTrue(batch.allSatisfy { $0.plan.isEmpty }, "No Today plan on future tasks")
+        let cloudJSON = #"{"text":"Prepare deck and book lunch","actions":[{"kind":"create","fields":{"title":"Prepare deck","space":"work","priority":"high","minutes":25}},{"kind":"create","fields":{"title":"Book lunch","due":"2026-12-08"}}]}"#
+        let cloud = try? JSONDecoder().decode(VoiceResult.self, from: Data(cloudJSON.utf8))
+        expectEqual(cloud?.tasks(today: today).first?.minutes, 25, "Combined recording metadata")
+        expectEqual(cloud?.tasks(today: today).last?.due, "2026-12-08", "Combined recording second task")
+        let update = #"{"text":"Move it","actions":[{"kind":"update","fields":{"title":"Move it"}}]}"#
+        let rejected = try? JSONDecoder().decode(VoiceResult.self, from: Data(update.utf8))
+        expectEqual(rejected?.tasks(today: today), [], "A voice capture cannot overwrite a task")
+
         // Weekend rollover checks
         expectEqual(
             CaptureParser.parse("Submit expenses by the end of this week", today: "2026-12-12"),
@@ -154,6 +184,35 @@ struct DaylineCoreTestRunner {
         let deepWork = DaylineTask(id: "deep", title: "Deep architecture review", due: today, priority: .high, minutes: 60, createdAt: 1)
         let quickWin = DaylineTask(id: "quick", title: "Approve PTO", due: today, priority: .normal, minutes: 5, createdAt: 2)
         expectEqual(SmartRanker.orderTasks([deepWork, quickWin], today: today, energy: .light, sort: .smart).map(\.id), ["quick", "deep"], "Light energy quick-win boost")
+
+        let business = DaylineTask(id: "work", title: "Work", space: .work, due: today)
+        let personal = DaylineTask(id: "home", title: "Home", space: .personal, due: today)
+        let workday = NextUpContext(today: today, minute: 600)
+        expectEqual(workday.recommend([personal, business]), business, "Work hours")
+        expectEqual(NextUpContext(today: today, minute: 1120).recommend([business, personal]), personal, "Personal hours")
+        expectEqual(NextUpContext(today: today, minute: 600, workStart: 11).recommend([business, personal]), personal, "Custom work hours")
+        expectEqual(NextUpContext(today: today, minute: 600, skips: ["work": 2]).recommend([business, personal]), personal, "Repeated skip penalty")
+        expectEqual(workday.recommend([business, personal], excluding: ["work"]), personal, "Skip current task")
+        expectEqual(NextUpContext(today: today, minute: 600, energy: .light).recommend([deepWork, quickWin]), quickWin, "Next Up energy")
+        let shortGap = NextUpContext(today: today, minute: 600, freeMinutes: 20)
+        expectEqual(shortGap.recommend([deepWork, quickWin]), quickWin, "Fits meeting gap")
+        let urgent = DaylineTask(title: "Deadline", due: today, dueTime: "10:25", minutes: 30)
+        expectEqual(shortGap.recommend([urgent, quickWin]), urgent, "Urgent deadline overrides meeting gap")
+        expectTrue(shortGap.reasons(for: urgent).contains("Due in 25m"), "Exact time explanation")
+        let now = Date()
+        let busy = DateInterval(start: now.addingTimeInterval(1500), duration: 1800)
+        expectEqual(NextUpContext.availableMinutes(now: now, busy: [busy]), 25, "Calendar gap")
+        expectEqual(NextUpContext.availableMinutes(now: now, busy: []), nil, "Unknown availability")
+        expectEqual(NextUpContext.availableMinutes(now: busy.start, busy: [busy]), 0, "Ongoing event")
+        let moved = urgent.planned(on: "2026-12-09")
+        expectEqual(moved.calendarDay, "2026-12-09", "Drop moves calendar entry")
+        expectEqual(moved.due, urgent.due, "Planning keeps due date")
+        expectEqual(moved.dueTime, urgent.dueTime, "Planning keeps time")
+        expectEqual(moved.planned(on: "invalid"), moved, "Reject invalid plan")
+        expectEqual(workday.recommend([moved, business]), business, "Respect deferred task")
+        expectEqual(SyncEngine.trackTaskChanges(previousTasks: [], nextTasks: batch, currentSync: SyncState()).pending.count, 3, "Batch queues all tasks for sync")
+
+        expectEqual(workday.recommend([moved]), nil, "Never immediately re-suggest the only deferred task")
 
         // 3-way sync rebase + concurrent step toggle merge
         let step1 = TaskStep(id: "s1", title: "Draft outline", done: false)

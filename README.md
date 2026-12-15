@@ -183,12 +183,14 @@ Requires Node.js 22.12+ (and Python 3.11+ with `cryptography` for the self-hoste
 Dayline also includes a pure Swift 6 / SwiftUI / AppKit native macOS app (`macos/`) with zero Electron or WebView overhead:
 - **Full desktop workspace** matching Dayline’s Today Pulse, Next Up, Monthly Calendar, Focus Mode, `⌘K` search, and `⌘Z` undo.
 - **Menu Bar companion:** Shows remaining Today count or a live Focus timer countdown (`14:32`) directly in the macOS menu bar with a fast popover.
-- **Global Quick Capture (`⌥ Space`):** Floating Spotlight-style capture bar accessible over any app or full-screen Space with live parsed preview chips and zero Accessibility permissions required.
+- **Instant voice capture** — Press `⌥ Space` anywhere to speak, then press it again to save. `Esc` cancels. Use “next task” to separate less obvious actions. The confirmation offers one Undo for the entire batch. The time limit defaults to five minutes. Use `⌘N` for typed capture.
+- **Next Up** — Suggestions adapt to deadlines, estimates, Light mode, weekday work hours and repeated skips. Enable **Settings → Next Up → Fit tasks before calendar events** to consider busy times in Mac Calendar. macOS requests full calendar access for reading. Dayline uses those times locally and makes no edits through Mac Calendar.
+- **Navigate** — Click a row to edit. Click the date to change a plan or explicitly edit its deadline. Hover for the priority menu and extra actions. Press Space on a selected row to start or pause focus. Drag a task to a day in Calendar to move its plan while retaining its deadline.
 - **Native Apple On-Device Speech + Optional Server Cloud Dictation:** Instant `SFSpeechRecognizer` dictation with optional Gemini/OpenAI/Opus server transcription.
 - **Offline-first 3-way sync:** Syncs bidirectionally with the same Dayline server (`/api/task-sync` and `/api/gcal/*`) as your mobile PWA and Muse MCP server.
 
 ```sh
-npm run test:macos    # Runs 62 native Swift parser, ranking, sync & ICS tests
+npm run test:macos    # Runs native Swift capture, ranking, sync & ICS tests
 npm run build:macos   # Compiles arm64 release, signs, and installs /Applications/Dayline.app
 ```
 

@@ -228,7 +228,7 @@ private struct MenuBarPopoverView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(DaylineTheme.muted)
                 Spacer()
-                Button("Floating Capture (⌥Space)", action: openQuickCapture)
+                Button("Speak (⌥Space)", action: openQuickCapture)
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(DaylineTheme.green)
                     .buttonStyle(.plain)

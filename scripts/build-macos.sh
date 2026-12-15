@@ -80,6 +80,8 @@ cat > "$contents/Info.plist" <<'PLIST'
   <string>14.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSCalendarsFullAccessUsageDescription</key>
+  <string>Dayline reads busy times locally to suggest tasks that fit before your next event. It does not edit your Mac calendars.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>Dayline uses the microphone to dictate tasks and voice updates.</string>
   <key>NSSpeechRecognitionUsageDescription</key>

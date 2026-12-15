@@ -5,6 +5,9 @@ import UniformTypeIdentifiers
 
 struct CalendarWorkspaceView: View {
     @Bindable var store: DaylineStore
+    @StateObject private var dropDay = StateBox("")
+    @StateObject private var cellBounds = StateBox([String: CGRect]())
+    @StateObject private var dragged = StateBox<(title: String, point: CGPoint)?>(nil)
     private let weekdays = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]
 
     private var gridDates: [(iso: String, inMonth: Bool)] {
@@ -22,7 +25,7 @@ struct CalendarWorkspaceView: View {
     }
 
     private func tasksForDay(_ iso: String) -> [DaylineTask] {
-        let matching = store.openTasks.filter { ($0.due.isEmpty ? $0.plan : $0.due) == iso }
+        let matching = store.openTasks.filter { $0.calendarDay == iso }
         return SmartRanker.orderTasks(matching, today: store.today, sort: .date)
     }
 
@@ -100,6 +103,18 @@ struct CalendarWorkspaceView: View {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 7), spacing: 6) {
                     ForEach(gridDates, id: \.iso) { cell in
                         dayCell(iso: cell.iso, inMonth: cell.inMonth)
+                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("dayGrid")) } action: { rect in
+                                cellBounds.value[cell.iso] = rect
+                            }
+                            .onDisappear { cellBounds.value.removeValue(forKey: cell.iso) }
+                    }
+                }
+                .coordinateSpace(name: "dayGrid")
+                .overlay {
+                    if let drag = dragged.value {
+                        Text(drag.title).lineLimit(1).font(.callout.bold())
+                            .padding(8).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9))
+                            .position(drag.point).allowsHitTesting(false)
                     }
                 }
             }
@@ -190,7 +205,7 @@ struct CalendarWorkspaceView: View {
                 }
 
                 ForEach(dayTasks.prefix(2)) { task in
-                    let prefix = DateHelpers.isClockTime(task.dueTime) ? "\(DateHelpers.dueTimeText(task.dueTime, compact: true)) " : ""
+                    let prefix = task.due == iso && DateHelpers.isClockTime(task.dueTime) ? "\(DateHelpers.dueTimeText(task.dueTime, compact: true)) " : ""
                     Text("\(prefix)\(task.title)")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(DaylineTheme.spaceForeground(task.space))
@@ -199,6 +214,20 @@ struct CalendarWorkspaceView: View {
                         .padding(.vertical, 2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(DaylineTheme.spaceBackground(task.space), in: RoundedRectangle(cornerRadius: 5))
+                        .contentShape(Rectangle())
+                        .highPriorityGesture(DragGesture(minimumDistance: 4, coordinateSpace: .named("dayGrid"))
+                            .onChanged { value in
+                                dragged.value = (task.title, value.location)
+                                dropDay.value = day(at: value.location) ?? ""
+                            }
+                            .onEnded { value in
+                                dragged.value = nil
+                                dropDay.value = ""
+                                if let target = day(at: value.location), target != iso {
+                                    move(task.id, to: target)
+                                }
+                            })
+                        .help("Drag to another day to change the plan")
                 }
 
                 if dayTasks.count > 2 {
@@ -211,7 +240,8 @@ struct CalendarWorkspaceView: View {
                 Spacer(minLength: 0)
             }
             .padding(6)
-            .frame(minHeight: 82, alignment: .topLeading)
+            .frame(maxWidth: .infinity, minHeight: 82, alignment: .topLeading)
+            .contentShape(Rectangle())
             .background(
                 isSelected ? DaylineTheme.greenSoft.opacity(0.6) : (inMonth ? DaylineTheme.surface : DaylineTheme.canvas.opacity(0.5)),
                 in: RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -222,6 +252,30 @@ struct CalendarWorkspaceView: View {
             )
         }
         .buttonStyle(.plain)
+        .overlay {
+            if dropDay.value == iso {
+                RoundedRectangle(cornerRadius: 10).stroke(DaylineTheme.green, lineWidth: 3).allowsHitTesting(false)
+            }
+        }
+        .dropDestination(for: TaskDrag.self) { items, _ in
+            guard let item = items.first, item.session == store.dragSession,
+                  store.openTasks.contains(where: { $0.id == item.id }) else { return false }
+            move(item.id, to: iso)
+            return true
+        } isTargeted: { over in
+            if over { dropDay.value = iso }
+            else if dropDay.value == iso { dropDay.value = "" }
+        }
+    }
+
+    private func day(at point: CGPoint) -> String? {
+        cellBounds.value.first { $0.value.contains(point) }?.key
+    }
+
+    private func move(_ id: String, to iso: String) {
+        store.reschedule(id, to: iso)
+        store.selectedCalendarDate = iso
+        store.calendarMonth = String(iso.prefix(7))
     }
 
     private func exportICS() {

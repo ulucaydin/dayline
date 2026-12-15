@@ -11,7 +11,7 @@ struct DaylineMacApp: App {
             MainWindowView(
                 store: appDelegate.store,
                 openSettings: { appDelegate.openSettingsWindow() },
-                openQuickCapture: { appDelegate.quickCapture.show() }
+                openQuickCapture: { appDelegate.quickCapture.toggle() }
             )
             .frame(minWidth: 780, minHeight: 580)
         }
@@ -62,14 +62,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var menuBar: MenuBarController?
     private let hotkey = GlobalHotkeyManager()
     private var settingsWindow: NSWindow?
+    private var keyMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
 
+        store.openVoice = { [weak self] space, due, plan in
+            self?.quickCapture.listen(space: space, due: due, plan: plan)
+        }
         menuBar = MenuBarController(
             store: store,
             openMainWindow: { [weak self] in self?.bringMainWindowToFront() },
-            openQuickCapture: { [weak self] in self?.quickCapture.show() }
+            openQuickCapture: { [weak self] in self?.quickCapture.toggle() }
         )
 
         store.onMenuBarNeedsRefresh = { [weak self] in
@@ -80,15 +84,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         configureHotkey(enabled: store.globalHotkeyEnabled)
 
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            self?.handleSpace(event) == true ? nil : event
+        }
+
         NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
+                self?.store.refreshSchedule()
                 self?.store.syncNow()
             }
         }
+    }
+
+    private func handleSpace(_ event: NSEvent) -> Bool {
+        guard event.keyCode == 49,
+              event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+              let window = event.window, window.isKeyWindow, window != settingsWindow,
+              !(window.firstResponder is NSText), !(window.firstResponder is NSControl),
+              !store.isSearchOpen, store.editingTask == nil else { return false }
+        if store.isFocusSheetOpen, window.sheetParent != nil {
+            if !event.isARepeat { store.toggleFocusTimer() }
+            return true
+        }
+        guard window.canBecomeMain, window.attachedSheet == nil else { return false }
+        let selected = store.openTasks.first { $0.id == store.selectedTaskID }
+        guard let task = selected ?? store.focusedTask ?? (store.activeView == .today ? store.nextUpTask : nil)
+        else { return false }
+        if !event.isARepeat { store.focusFromKeyboard(task) }
+        return true
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

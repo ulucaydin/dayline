@@ -52,10 +52,24 @@ struct SettingsView: View {
                     .font(.system(size: 11.5))
                     .foregroundStyle(DaylineTheme.muted)
 
-                Toggle("Global Quick Capture hotkey (⌥ Space)", isOn: Binding(
+                Toggle("Instant voice capture (⌥ Space)", isOn: Binding(
                     get: { store.globalHotkeyEnabled },
                     set: { store.setGlobalHotkeyEnabled($0) }
                 ))
+                Stepper("Stop & save after \(store.voiceLimit) min", value: $store.voiceLimit, in: 1...7)
+            }
+
+            Section("Next Up") {
+                Stepper("Weekday start · \(store.workStart):00", value: $store.workStart, in: 0...(store.workEnd - 1))
+                Stepper("Weekday end · \(store.workEnd):00", value: $store.workEnd, in: (store.workStart + 1)...24)
+                Toggle("Fit tasks before calendar events", isOn: Binding(
+                    get: { store.useBusyTimes }, set: store.setBusyTimes
+                ))
+                Text(store.calendarAccessDenied
+                    ? "Allow calendar access in System Settings → Privacy & Security → Calendars."
+                    : "Uses busy times from Mac Calendar locally. No events are changed.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("Focus Timer") {
@@ -97,6 +111,7 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .frame(width: 500, height: 470)
+        .onExitCommand { NSApp.keyWindow?.performClose(nil) }
         .onAppear {
             urlInput.value = store.serverURL
             store.refreshRemoteMetadata()

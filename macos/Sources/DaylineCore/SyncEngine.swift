@@ -465,20 +465,27 @@ public struct DaylineAPIClient: Sendable {
         return try JSONDecoder().decode(CaptureAvailability.self, from: data)
     }
 
-    public func transcribeAudio(wavData: Data, provider: VoiceCaptureProvider) async throws -> String {
+    public func transcribeAudio(wavData: Data, provider: VoiceCaptureProvider) async throws -> VoiceResult {
         var req = URLRequest(url: try endpoint("api/dictation?provider=\(provider.rawValue)"))
         req.httpMethod = "POST"
-        req.timeoutInterval = 30
+        let boundary = UUID().uuidString
+        req.timeoutInterval = 75
         req.cachePolicy = .reloadIgnoringLocalCacheData
-        req.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
-        req.httpBody = wavData
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        var body = Data()
+        for (key, value) in [("mode", "voice"), ("selected", "false"), ("date", DateHelpers.localDate())] {
+            body.append(contentsOf: "--\(boundary)\r\nContent-Disposition: form-data; name=\"\(key)\"\r\n\r\n\(value)\r\n".utf8)
+        }
+        body.append(contentsOf: "--\(boundary)\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"capture.wav\"\r\nContent-Type: audio/wav\r\n\r\n".utf8)
+        body.append(wavData)
+        body.append(contentsOf: "\r\n--\(boundary)--\r\n".utf8)
+        req.httpBody = body
         let (data, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String ?? ""
             throw DaylineAPIError.serverError((resp as? HTTPURLResponse)?.statusCode ?? 500, msg)
         }
-        let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-        return (obj?["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return try JSONDecoder().decode(VoiceResult.self, from: data)
     }
 
     public func cleanupTranscript(text: String) async throws -> String {

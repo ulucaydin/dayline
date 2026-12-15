@@ -7,7 +7,7 @@ import Speech
 private final class PCMBufferBox: @unchecked Sendable {
     private let lock = NSLock()
     private var samples = Data()
-    private let maxBytes = 16_000 * 2 * 120 // up to 2 minutes
+    private let maxBytes = 16_000 * 2 * 420 // server limit
 
     func append(_ chunk: Data) {
         lock.lock()
@@ -58,172 +58,227 @@ private final class PCMBufferBox: @unchecked Sendable {
     }
 }
 
+
+private enum CaptureError: Error { case format }
+
 @Observable
 @MainActor
 public final class SpeechCoordinator {
-    public var isListening = false
-    public var isTranscribing = false
-    public var transcript = ""
-    public var errorMessage = ""
-
-    private var audioEngine: AVAudioEngine?
-    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
-    private var recognitionTask: SFSpeechRecognitionTask?
-    private let pcmBox = PCMBufferBox()
-    private var activeProvider: VoiceCaptureProvider = .device
-    private var activeServerURL = ""
-    private var onTranscriptUpdate: ((String) -> Void)?
+    public enum Phase { case idle, starting, listening, finishing }
+    public private(set) var phase: Phase = .idle
+    public private(set) var transcript = ""
+    public private(set) var errorMessage = ""
+    private var engine: AVAudioEngine?
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var recognition: SFSpeechRecognitionTask?
+    private var audio = PCMBufferBox()
+    private var provider: VoiceCaptureProvider = .device
+    private var server = ""
+    private var generation = 0
+    private var segment = 0
+    private var prefix = ""
+    private var timer: Task<Void, Never>?
+    private var upload: Task<Void, Never>?
+    private var completion: ((VoiceResult) -> Void)?
 
     public init() {}
 
-    public func start(
-        provider: VoiceCaptureProvider,
-        serverURL: String,
-        onUpdate: @escaping (String) -> Void
-    ) {
-        if isListening {
-            stop()
+    public func start(provider: VoiceCaptureProvider, serverURL: String, minutes: Int,
+                      onFinish: @escaping (VoiceResult) -> Void) {
+        guard phase == .idle else { return }
+        cancel()
+        let id = generation
+        self.provider = provider
+        server = serverURL
+        completion = onFinish
+        phase = .starting
+        if (provider == .gemini || provider == .openai) && server.isEmpty {
+            fail("Set the Dayline server URL in Settings for cloud dictation.")
             return
         }
-        errorMessage = ""
-        transcript = ""
-        activeProvider = provider
-        activeServerURL = serverURL
-        onTranscriptUpdate = onUpdate
-
-        Task {
-            let micOK = await requestMicrophonePermission()
-            guard micOK else {
-                errorMessage = "Microphone access denied. Enable Dayline in System Settings → Privacy & Security → Microphone."
-                return
-            }
-
+        Task { [self] in
+            let allowed = await requestMicrophonePermission()
+            guard id == generation else { return }
+            guard allowed else { fail("Allow Dayline to use the microphone in System Settings → Privacy & Security."); return }
             if provider == .device || provider == .opus {
-                let speechOK = await requestSpeechPermission()
-                guard speechOK else {
-                    errorMessage = "Speech Recognition permission denied. Enable Dayline in System Settings → Privacy & Security → Speech Recognition."
-                    return
-                }
-                startAppleDictation()
+                let permitted = await requestSpeechPermission()
+                guard id == generation else { return }
+                guard permitted else { fail("Enable Speech Recognition for Dayline in System Settings → Privacy & Security."); return }
+                startApple(id)
             } else {
-                startCloudRecording()
+                startCloud()
+            }
+            guard phase == .listening else { return }
+            timer = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(60 * min(7, max(1, minutes))))
+                if !Task.isCancelled, self?.generation == id { self?.stop() }
             }
         }
+    }
+
+    private func stopEngine() {
+        engine?.inputNode.removeTap(onBus: 0)
+        engine?.stop()
+        engine = nil
+    }
+
+    public func cancel() {
+        generation += 1
+        timer?.cancel()
+        upload?.cancel()
+        stopEngine()
+        request?.endAudio()
+        request = nil
+        recognition?.cancel()
+        recognition = nil
+        audio = PCMBufferBox()
+        completion = nil
+        prefix = ""
+        transcript = ""
+        errorMessage = ""
+        phase = .idle
+    }
+
+    private func fail(_ message: String) {
+        let draft = transcript
+        cancel()
+        transcript = draft
+        errorMessage = message
     }
 
     public func stop() {
-        guard isListening else { return }
-        isListening = false
-
-        audioEngine?.inputNode.removeTap(onBus: 0)
-        audioEngine?.stop()
-        audioEngine = nil
-
-        recognitionRequest?.endAudio()
-        recognitionRequest = nil
-        recognitionTask?.cancel()
-        recognitionTask = nil
-
-        let provider = activeProvider
-        let serverURL = activeServerURL
-        let currentText = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if provider == .gemini || provider == .openai {
-            let wav = pcmBox.buildWAV()
-            pcmBox.reset()
-            guard wav.count > 44, !serverURL.isEmpty else {
-                if serverURL.isEmpty { errorMessage = "Set your Dayline server URL in Settings to use cloud transcription." }
-                return
+        guard phase == .listening else { return }
+        timer?.cancel()
+        phase = .finishing
+        stopEngine()
+        let id = generation
+        if let request {
+            // Let Speech deliver trailing words before falling back to the last partial.
+            request.endAudio()
+            timer = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(2))
+                if !Task.isCancelled, self?.generation == id { self?.finishApple() }
             }
-            isTranscribing = true
-            Task {
-                defer { isTranscribing = false }
+        } else {
+            let wav = audio.buildWAV()
+            audio.reset()
+            guard wav.count > 44 else { fail("No sound recorded. Try again."); return }
+            upload = Task {
                 do {
-                    let api = DaylineAPIClient(baseURL: serverURL)
-                    let text = try await api.transcribeAudio(wavData: wav, provider: provider)
-                    if !text.isEmpty {
-                        transcript = text
-                        onTranscriptUpdate?(text)
-                    }
+                    let result = try await DaylineAPIClient(baseURL: server).transcribeAudio(wavData: wav, provider: provider)
+                    if id == generation { deliver(result) }
                 } catch {
-                    errorMessage = error.localizedDescription
-                }
-            }
-        } else if provider == .opus, !currentText.isEmpty, !serverURL.isEmpty {
-            isTranscribing = true
-            Task {
-                defer { isTranscribing = false }
-                let api = DaylineAPIClient(baseURL: serverURL)
-                if let cleaned = try? await api.cleanupTranscript(text: currentText), !cleaned.isEmpty {
-                    transcript = cleaned
-                    onTranscriptUpdate?(cleaned)
+                    if id == generation { fail(error.localizedDescription) }
                 }
             }
         }
     }
 
-    private func startAppleDictation() {
-        guard let recognizer = SFSpeechRecognizer(locale: Locale.current), recognizer.isAvailable else {
-            errorMessage = "Apple Speech Recognition is currently unavailable."
-            return
+    private func finishApple() {
+        guard phase == .finishing, request != nil else { return }
+        timer?.cancel()
+        segment += 1
+        request = nil
+        recognition?.cancel()
+        recognition = nil
+        let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard provider == .opus, !text.isEmpty, !server.isEmpty else { deliver(VoiceResult(text: text)); return }
+        let id = generation
+        upload = Task {
+            let cleaned = try? await DaylineAPIClient(baseURL: server).cleanupTranscript(text: text)
+            if id == generation { deliver(VoiceResult(text: cleaned.flatMap { $0.isEmpty ? nil : $0 } ?? text)) }
         }
+    }
 
+    private func deliver(_ result: VoiceResult) {
+        guard phase == .finishing else { return }
+        guard !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            fail("No speech detected. Try again."); return
+        }
+        let callback = completion
+        cancel()
+        callback?(result)
+    }
+
+    private func startApple(_ id: Int) {
+        guard let recognizer = SFSpeechRecognizer(locale: Locale.current), recognizer.isAvailable,
+              recognizer.supportsOnDeviceRecognition else {
+            fail("On-device speech is unavailable for this language. Try another provider in Settings."); return
+        }
         let engine = AVAudioEngine()
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        if recognizer.supportsOnDeviceRecognition {
-            request.requiresOnDeviceRecognition = true
-        }
-
-        let inputNode = engine.inputNode
-        let format = inputNode.outputFormat(forBus: 0)
-        inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            request.append(buffer)
-        }
-
+        let req = SFSpeechAudioBufferRecognitionRequest()
+        req.shouldReportPartialResults = true
+        req.addsPunctuation = true
+        req.requiresOnDeviceRecognition = true
+        let input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else { fail("No microphone available."); return }
+        Self.installSpeechTap(input, format, req)
+        self.engine = engine
+        request = req
         do {
             engine.prepare()
             try engine.start()
-            self.audioEngine = engine
-            self.recognitionRequest = request
-            self.isListening = true
-
-            self.recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if let result {
-                        let text = result.bestTranscription.formattedString
-                        self.transcript = text
-                        self.onTranscriptUpdate?(text)
-                    }
-                    if error != nil && self.isListening {
-                        self.stop()
-                    }
-                }
-            }
-        } catch {
-            errorMessage = "Could not start audio capture: \(error.localizedDescription)"
-            isListening = false
+            phase = .listening
+        } catch { fail("Couldn’t start microphone: \(error.localizedDescription)"); return }
+        segment += 1
+        let part = segment
+        recognition = Self.recognize(recognizer, req) { [weak self] text, final, failed in
+            guard let self, generation == id, segment == part else { return }
+            if let text, !text.isEmpty { transcript = prefix + text }
+            guard final || failed else { return }
+            if phase == .finishing { finishApple(); return }
+            guard phase == .listening else { return }
+            if failed && !final { fail("Speech recognition stopped. Try again or type your task."); return }
+            // Apple may finalize a segment before the user stops talking.
+            prefix = transcript.isEmpty ? "" : transcript + ". "
+            stopEngine()
+            startApple(id)
         }
     }
 
-    private func startCloudRecording() {
-        pcmBox.reset()
+    // Audio callbacks run off the main actor.
+    nonisolated private static func installSpeechTap(_ input: AVAudioInputNode, _ format: AVAudioFormat,
+                                                      _ request: SFSpeechAudioBufferRecognitionRequest) {
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in request.append(buffer) }
+    }
+
+    nonisolated private static func recognize(_ recognizer: SFSpeechRecognizer,
+        _ request: SFSpeechAudioBufferRecognitionRequest,
+        update: @escaping @MainActor @Sendable (String?, Bool, Bool) -> Void) -> SFSpeechRecognitionTask {
+        recognizer.recognitionTask(with: request) { result, error in
+            let text = result?.bestTranscription.formattedString
+            let final = result?.isFinal == true
+            let failed = error != nil
+            Task { @MainActor in update(text, final, failed) }
+        }
+    }
+
+    private func startCloud() {
         let engine = AVAudioEngine()
-        let inputNode = engine.inputNode
-        let inputFormat = inputNode.outputFormat(forBus: 0)
+        let input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else { fail("No microphone available."); return }
+        do {
+            try Self.installCloudTap(input, format, audio)
+            self.engine = engine
+            engine.prepare()
+            try engine.start()
+            phase = .listening
+        } catch { fail("Couldn’t start recording: \(error.localizedDescription)") }
+    }
+
+    nonisolated private static func installCloudTap(_ inputNode: AVAudioInputNode, _ inputFormat: AVAudioFormat,
+                                                     _ box: PCMBufferBox) throws {
         guard let targetFormat = AVAudioFormat(
             commonFormat: .pcmFormatInt16,
             sampleRate: 16_000,
             channels: 1,
             interleaved: true
         ), let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
-            errorMessage = "Could not configure 16 kHz audio recorder."
-            return
+            throw CaptureError.format
         }
 
-        let box = self.pcmBox
         inputNode.removeTap(onBus: 0)
         inputNode.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { buffer, _ in
             let ratio = targetFormat.sampleRate / max(1, inputFormat.sampleRate)
@@ -246,15 +301,6 @@ public final class SpeechCoordinator {
             }
         }
 
-        do {
-            engine.prepare()
-            try engine.start()
-            self.audioEngine = engine
-            self.isListening = true
-        } catch {
-            errorMessage = "Could not start recording: \(error.localizedDescription)"
-            isListening = false
-        }
     }
 
     private func requestMicrophonePermission() async -> Bool {

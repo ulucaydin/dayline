@@ -394,3 +394,133 @@ public enum CaptureParser {
         )
     }
 }
+
+// Voice batches are create-only. A transcript can never change an existing task.
+public struct VoiceResult: Decodable, Sendable {
+    public let text: String
+    private let actions: [Action]?
+    private struct Action: Decodable, Sendable {
+        let kind: String
+        let fields: Fields
+    }
+    private struct Fields: Decodable, Sendable {
+        let title, due, dueTime, plan, notes: String?
+        let space: TaskSpace?
+        let priority: TaskPriority?
+        let minutes: Int?
+        let steps: [String]?
+    }
+
+    public init(text: String) {
+        self.text = text
+        actions = nil
+    }
+
+    public func tasks(today: String, space: TaskSpace = .inbox, due: String = "", plan: String = "") -> [DaylineTask] {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+        let local = CaptureParser.parseVoice(text, today: today)
+        func makeTask(_ p: ParsedCapture, _ fields: Fields? = nil) -> DaylineTask {
+            let date = p.due ?? due
+            let planned = fields?.plan ?? (date.isEmpty || date == today ? plan : "")
+            return DaylineTask(title: p.title, space: p.space ?? space,
+                due: date.isEmpty && p.dueTime != nil ? today : date, dueTime: p.dueTime ?? "",
+                plan: planned, priority: p.priority ?? .normal, minutes: p.minutes,
+                notes: fields?.notes ?? "", steps: (fields?.steps ?? []).map { TaskStep(title: $0) })
+        }
+        guard let actions, !actions.isEmpty, actions.count <= 8,
+              actions.allSatisfy({ $0.kind == "create" && $0.fields.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false })
+        else {
+            if let actions, actions.contains(where: { $0.kind != "create" }) { return [] }
+            return local.map { makeTask($0) }
+        }
+        if actions.count < local.count { return local.map { makeTask($0) } }
+        return actions.enumerated().map { index, action in
+            let f = action.fields
+            let hint = local.count == actions.count ? local[index] : nil
+            let day = DateHelpers.validDate(f.due ?? "")
+            let time = DateHelpers.validDueTime(f.dueTime ?? "")
+            return makeTask(ParsedCapture(title: f.title ?? "", space: f.space ?? hint?.space,
+                due: day.isEmpty ? hint?.due : day, dueTime: time.isEmpty ? hint?.dueTime : time,
+                priority: f.priority ?? hint?.priority, minutes: f.minutes ?? hint?.minutes), f)
+        }
+    }
+}
+
+extension CaptureParser {
+    // Split only where a new action starts. Preserve noun lists like “buy milk and eggs”.
+    private static let actionVerb = #"call|text|email|e-mail|phone|write|finish|send|buy|pick up|drop off|collect|book|schedule|reschedule|clean|fix|pay|check|read|go|order|prepare|submit|review|update|follow up|renew|file|make|do|take|bring|get|meet|cancel|return|reply|contact|find|wash|walk|water|start|complete|print|sign|plan|draft|arrange|visit|talk|confirm|change|pack|replace|remind|set up|cook|deliver|research|upload|download|organize|create|ask|register|refill|run|work on"#
+    private static let voiceLead = #"(?:(?:please\s+)?(?:i\s+(?:need|want|have)\s+to\s+|remind me to\s+|don['’]t forget to\s+|please\s+))"#
+    private static let batchSeparator = makeRegex(
+        #"\s*(?:[;\n]+|(?:,\s*)?\b(?:and\s+)?(?:next task|new task)\b[:,]?|(?:[,!?]|\.(?!\d)|\b(?:and then|and also|then|and|also)\b)\s*(?:and\s+)?(?=(?:(?:\#(coreDayPattern))[, ]+\s*)?(?:\#(voiceLead))?(?:\#(actionVerb))\b))\s*"#
+    )
+    private static let spokenDate = makeRegex(#"^(?:(?:on|by)\s+)?(\#(coreDayPattern))\b[,:]?\s+(?=\#(voiceLead)|(?:\#(actionVerb))\b)"#)
+    private static let spokenTime = makeRegex(#"\s+(?:at|by|before)\s+(noon|midnight|\#(clockTimePattern))$"#)
+    private static let spokenDuration = makeRegex(#"\s+(?:for\s+)?(\d{1,3})\s*(?:minutes?|mins?)$"#)
+    private static let spokenPriority = makeRegex(#"^(\#(priorityPhrasePattern))[,:]?\s+(?=(?:\#(actionVerb))\b)"#)
+    private static let personalWords = makeRegex(#"\b(?:dentist|doctor|groceries|grocery|laundry|pharmacy|vet|daycare|prescription|personal|kids|pediatrician)\b"#)
+    private static let workWords = makeRegex(#"\b(?:quarterly report|client|expense report|standup|proposal|team meeting|payroll|sprint|roadmap|coworker|colleague)\b"#)
+
+    public static func parseVoice(_ text: String, today: String) -> [ParsedCapture] {
+        let trim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",.?!:;"))
+        let input = text.trimmingCharacters(in: trim)
+        let shared = firstMatch(spokenDate, in: input).flatMap { group($0, 1, in: input) }
+            .map { captureDate($0, today: today) }
+        let parts = batchSeparator.stringByReplacingMatches(in: input, range: NSRange(input.startIndex..., in: input), withTemplate: "\n")
+        return parts.split(separator: "\n").compactMap { raw in
+            var line = String(raw).trimmingCharacters(in: trim)
+            var day = shared
+            if let match = firstMatch(spokenDate, in: line), let date = group(match, 1, in: line),
+               let range = Range(match.range, in: line) {
+                day = captureDate(date, today: today)
+                line.removeSubrange(range)
+            }
+            line = line.replacingOccurrences(of: #"(?i)^(?:\#(voiceLead))+"#, with: "", options: .regularExpression)
+            var time: String?
+            var estimate: Int?
+            var priority: TaskPriority?
+            if let m = firstMatch(spokenPriority, in: line),
+               let label = group(m, 1, in: line), let range = Range(m.range, in: line) {
+                priority = capturePriority(label)
+                line.removeSubrange(range)
+            }
+            // Peel off spoken modifiers in either order, including "before noon" on a shared day.
+            var result = ParsedCapture(title: line)
+            while !line.isEmpty {
+                let previous = line
+                if let m = firstMatch(spokenDuration, in: line), let n = group(m, 1, in: line).flatMap(Int.init),
+                   (1...480).contains(n), let r = Range(m.range, in: line) {
+                    estimate = n
+                    line.removeSubrange(r)
+                } else if let m = firstMatch(spokenTime, in: line), let label = group(m, 1, in: line),
+                          let r = Range(m.range, in: line), !extractDueTime(label).isEmpty {
+                    time = extractDueTime(label)
+                    line.removeSubrange(r)
+                } else if let r = line.range(of: #"(?i)\s+after work$"#, options: .regularExpression) {
+                    time = "evening"
+                    line.removeSubrange(r)
+                } else {
+                    let p = parse(line, today: today)
+                    result.due = result.due ?? p.due
+                    result.space = result.space ?? p.space
+                    result.priority = result.priority ?? p.priority
+                    result.minutes = result.minutes ?? p.minutes
+                    result.dueTime = result.dueTime ?? p.dueTime
+                    line = p.title
+                }
+                line = line.trimmingCharacters(in: trim)
+                if previous == line { break }
+            }
+            guard line.rangeOfCharacter(from: .alphanumerics) != nil else { return nil }
+            result.title = line
+            result.dueTime = result.dueTime ?? time
+            result.due = result.due ?? day ?? (result.dueTime == nil ? nil : today)
+            result.minutes = result.minutes ?? estimate
+            result.priority = result.priority ?? priority
+            if result.space == nil {
+                if matches(personalWords, in: line) { result.space = .personal }
+                else if matches(workWords, in: line) { result.space = .work }
+            }
+            return result
+        }
+    }
+}

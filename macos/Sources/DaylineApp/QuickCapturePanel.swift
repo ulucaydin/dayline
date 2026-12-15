@@ -3,6 +3,11 @@ import DaylineCore
 import SwiftUI
 
 private final class FloatingCapturePanel: NSPanel {
+    var onEscape: (() -> Void)?
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, event.keyCode == 53 { onEscape?(); return }
+        super.sendEvent(event)
+    }
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 }
@@ -17,15 +22,44 @@ final class QuickCapturePanelController: NSObject, NSWindowDelegate {
         super.init()
     }
 
+    private var voicePanel = false
+    private var closeTimer: Task<Void, Never>?
+
     func toggle() {
-        if let panel, panel.isVisible {
-            hide()
-        } else {
-            show()
+        switch store.speech.phase {
+        case .starting: hide()
+        case .listening: store.speech.stop()
+        case .finishing: break
+        case .idle: listen()
+        }
+    }
+
+    func listen(space: TaskSpace = .inbox, due: String = "", plan: String = "") {
+        let speech = store.speech
+        guard speech.phase == .idle else { return }
+        voicePanel = true
+        present(VoicePanel(store: store, retry: { [weak self] in self?.listen(space: space, due: due, plan: plan) },
+                           cancel: { [weak self] in self?.hide() }))
+        speech.start(provider: store.voiceProvider, serverURL: store.serverURL, minutes: store.voiceLimit) { [weak self] result in
+            guard let self else { return }
+            let batch = store.saveVoice(result, space: space, due: due, plan: plan)
+            let change = store.changeNumber
+            present(VoiceReceipt(store: store, tasks: batch, change: change, close: { [weak self] in self?.hide() }))
+            closeTimer = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(batch.count > 1 ? 8 : 5))
+                if !Task.isCancelled { self?.hide() }
+            }
         }
     }
 
     func show() {
+        guard store.speech.phase == .idle else { return }
+        voicePanel = false
+        present(QuickCapturePanelView(store: store, onClose: { [weak self] in self?.hide() }))
+    }
+
+    private func present<Content: View>(_ content: Content) {
+        closeTimer?.cancel()
         if panel == nil {
             let created = FloatingCapturePanel(
                 contentRect: NSRect(x: 0, y: 0, width: 620, height: 150),
@@ -41,33 +75,33 @@ final class QuickCapturePanelController: NSObject, NSWindowDelegate {
             created.hasShadow = true
             created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
             created.delegate = self
+            created.onEscape = { [weak self] in self?.hide() }
             self.panel = created
         }
 
         guard let panel else { return }
-        let content = QuickCapturePanelView(store: store, onClose: { [weak self] in self?.hide() })
-        let hosting = NSHostingView(rootView: content)
-        hosting.frame = NSRect(x: 0, y: 0, width: 620, height: 150)
+        let hosting = NSHostingView(rootView: content.environment(\.colorScheme, .light))
         panel.contentView = hosting
+        panel.setContentSize(hosting.fittingSize)
 
         if let screen = NSScreen.main ?? NSScreen.screens.first {
             let vis = screen.visibleFrame
             let x = vis.midX - 310
-            let y = vis.maxY - 250
+            let y = vis.maxY - 100 - panel.frame.height
             panel.setFrameOrigin(NSPoint(x: x, y: y))
         }
 
-        NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
     }
 
     func hide() {
-        if store.speech.isListening { store.speech.stop() }
+        closeTimer?.cancel()
+        store.speech.cancel()
         panel?.orderOut(nil)
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        hide()
+        if !voicePanel { hide() }
     }
 }
 
@@ -106,5 +140,98 @@ private struct QuickCapturePanelView: View {
                 .stroke(DaylineTheme.lineStrong, lineWidth: 1)
         )
         .onExitCommand(perform: onClose)
+    }
+}
+
+private struct VoicePanel: View {
+    @Bindable var store: DaylineStore
+    let retry: () -> Void
+    let cancel: () -> Void
+
+    var body: some View {
+        let speech = store.speech
+        HStack(spacing: 16) {
+            Image(systemName: "waveform")
+                .font(.system(size: 24, weight: .medium))
+                .symbolEffect(.variableColor.iterative, isActive: speech.phase == .listening)
+                .foregroundStyle(DaylineTheme.green)
+                .frame(width: 48, height: 48)
+                .background(DaylineTheme.greenSoft, in: Circle())
+            VStack(alignment: .leading, spacing: 6) {
+                Group {
+                    switch speech.phase {
+                    case .starting: Text("Starting microphone…")
+                    case .listening: Text("Listening · \(store.voiceProvider.label)")
+                    case .finishing: Text("Finishing capture…")
+                    case .idle: Text("Nothing saved")
+                    }
+                }
+                .font(.system(size: 14, weight: .bold))
+                Text(!speech.errorMessage.isEmpty ? speech.errorMessage :
+                        (speech.transcript.isEmpty ? "⌥Space to save · Esc to cancel" : speech.transcript))
+                    .font(.system(size: 13))
+                    .lineLimit(3)
+                    .truncationMode(.head)
+                    .foregroundStyle(DaylineTheme.mutedStrong)
+            }
+            Spacer()
+            if speech.phase == .listening {
+                Button("Stop & save") { speech.stop() }
+                    .buttonStyle(PrimaryActionButtonStyle())
+            } else if speech.phase == .idle {
+                Button("Retry", action: retry).buttonStyle(PrimaryActionButtonStyle())
+            } else {
+                ProgressView().controlSize(.small)
+            }
+            Button(action: cancel) { Image(systemName: "xmark").frame(width: 24, height: 24) }
+                .buttonStyle(.plain).help("Cancel capture (Esc)")
+        }
+        .padding(20)
+        .frame(width: 620, height: 128)
+        .foregroundStyle(DaylineTheme.ink)
+        .background(DaylineTheme.surface, in: RoundedRectangle(cornerRadius: 18))
+    }
+}
+
+private struct VoiceReceipt: View {
+    @Bindable var store: DaylineStore
+    let tasks: [DaylineTask]
+    let change: Int
+    let close: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(tasks.isEmpty ? "No new task found. Try a clear action." :
+                        (tasks.count == 1 ? "Task added" : "\(tasks.count) tasks added"),
+                      systemImage: tasks.isEmpty ? "info.circle" : "checkmark.circle.fill")
+                    .font(.headline)
+                    .foregroundStyle(DaylineTheme.green)
+                Spacer()
+                if !tasks.isEmpty {
+                    Button("Undo") { store.undoCapture(tasks, change: change); close() }
+                        .buttonStyle(SecondaryActionButtonStyle(compact: true))
+                        .disabled(change != store.changeNumber)
+                }
+                Button(action: close) { Image(systemName: "xmark").frame(width: 24, height: 24) }.buttonStyle(.plain)
+            }
+            ForEach(tasks.prefix(5)) { task in
+                HStack {
+                    Text(task.title).lineLimit(1)
+                    Spacer()
+                    if task.priority == .high { Image(systemName: "flag.fill").foregroundStyle(DaylineTheme.warm) }
+                    if !task.due.isEmpty {
+                        Text(DateHelpers.dateText(task.due, today: store.today) + " " + DateHelpers.dueTimeText(task.dueTime))
+                    }
+                    TagPill(text: task.space.label, foreground: DaylineTheme.spaceForeground(task.space),
+                            background: DaylineTheme.spaceBackground(task.space))
+                }
+            }
+            if tasks.count > 5 { Text("+ \(tasks.count - 5) more") }
+        }
+        .padding(18)
+        .frame(width: 620)
+        .foregroundStyle(DaylineTheme.ink)
+        .background(DaylineTheme.surface, in: RoundedRectangle(cornerRadius: 18))
     }
 }

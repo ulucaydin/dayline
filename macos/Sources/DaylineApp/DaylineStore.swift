@@ -1,6 +1,7 @@
 import AppKit
 import DaylineCore
 import Foundation
+import EventKit
 import Network
 import Observation
 @preconcurrency import UserNotifications
@@ -72,6 +73,26 @@ final class DaylineStore {
     var calendarMonth: String = String(DateHelpers.localDate().prefix(7))
     var selectedCalendarDate: String = DateHelpers.localDate()
     var skippedNextUpIds: Set<String> = []
+    private var skips: [String: Int] = [:]
+    let dragSession = UUID()
+    var selectedTaskID: String?
+    var voiceLimit = UserDefaults.standard.object(forKey: "voiceMinutes") as? Int ?? 5 {
+        didSet { UserDefaults.standard.set(voiceLimit, forKey: "voiceMinutes") }
+    }
+    var workStart = UserDefaults.standard.object(forKey: "workStart") as? Int ?? 9 {
+        didSet { UserDefaults.standard.set(workStart, forKey: "workStart") }
+    }
+    var workEnd = UserDefaults.standard.object(forKey: "workEnd") as? Int ?? 17 {
+        didSet { UserDefaults.standard.set(workEnd, forKey: "workEnd") }
+    }
+    private(set) var useBusyTimes = UserDefaults.standard.bool(forKey: "useBusyTimes")
+    private(set) var calendarAccessDenied = false
+    private var busyIntervals: [DateInterval] = []
+    private var currentTime = Date()
+    private let availability = CalendarAvailability()
+    private var calendarRefresh: Task<Void, Never>?
+    var openVoice: ((TaskSpace, String, String) -> Void)?
+    private(set) var changeNumber = 0
     var editingTask: DaylineTask? = nil
     var isSearchOpen: Bool = false
     var isFocusSheetOpen: Bool = false
@@ -119,6 +140,10 @@ final class DaylineStore {
 
         startNetworkMonitor()
         startTimers()
+        if UserDefaults.standard.string(forKey: "skipDay") == today {
+            skips = UserDefaults.standard.dictionary(forKey: "skipCounts") as? [String: Int] ?? [:]
+        }
+        refreshSchedule()
         if !serverURL.isEmpty {
             syncStatus = .connecting
             scheduleSync(delay: 0.2)
@@ -168,17 +193,42 @@ final class DaylineStore {
         todayOpenTasks.compactMap(\.minutes).reduce(0, +)
     }
 
+    var nextUpContext: NextUpContext {
+        let clock = Calendar.current.dateComponents([.hour, .minute], from: currentTime)
+        let gap = NextUpContext.availableMinutes(now: currentTime, busy: busyIntervals)
+        return NextUpContext(today: today, minute: (clock.hour ?? 0) * 60 + (clock.minute ?? 0),
+                             workStart: workStart, workEnd: workEnd, energy: energy,
+                             freeMinutes: gap, skips: skips)
+    }
+
+    var suggestionPool: [DaylineTask] {
+        openTasks.filter { ($0.plan.isEmpty || $0.plan <= today) && (todaySpaceFilter == nil || $0.space == todaySpaceFilter) }
+    }
+
     var nextUpTask: DaylineTask? {
-        if let session = focusSession, let focused = tasks.first(where: { $0.id == session.taskId && !$0.isCompleted }) {
-            return focused
+        if let focusedTask, !focusedTask.isCompleted { return focusedTask }
+        return nextUpContext.recommend(suggestionPool, excluding: skippedNextUpIds)
+            ?? nextUpContext.recommend(suggestionPool)
+    }
+
+    func setBusyTimes(_ enabled: Bool) {
+        useBusyTimes = enabled
+        UserDefaults.standard.set(enabled, forKey: "useBusyTimes")
+        calendarAccessDenied = false
+        busyIntervals = []
+        refreshSchedule(requestAccess: enabled)
+    }
+
+    func refreshSchedule(requestAccess: Bool = false) {
+        currentTime = Date()
+        guard useBusyTimes, calendarRefresh == nil else { return }
+        calendarRefresh = Task {
+            let intervals = await availability.load(requestAccess: requestAccess)
+            calendarRefresh = nil
+            guard useBusyTimes else { return }
+            calendarAccessDenied = intervals == nil
+            busyIntervals = intervals ?? []
         }
-        let pool = todayOpenTasks.isEmpty
-            ? SmartRanker.orderTasks(openTasks, today: today, energy: energy, sort: .smart)
-            : SmartRanker.orderTasks(todayOpenTasks, today: today, energy: energy, sort: .smart)
-        if let candidate = pool.first(where: { !skippedNextUpIds.contains($0.id) }) {
-            return candidate
-        }
-        return pool.first
     }
 
     var focusedTask: DaylineTask? {
@@ -193,6 +243,7 @@ final class DaylineStore {
             undoStack.append(tasks)
             if undoStack.count > 25 { undoStack.removeFirst() }
         }
+        changeNumber += 1
         let prev = tasks
         tasks = next
         syncState = SyncEngine.trackTaskChanges(previousTasks: prev, nextTasks: next, currentSync: syncState)
@@ -229,6 +280,22 @@ final class DaylineStore {
         return task
     }
 
+    func saveVoice(_ result: VoiceResult, space: TaskSpace, due: String, plan: String) -> [DaylineTask] {
+        let added = result.tasks(today: today, space: space, due: due, plan: plan)
+        if !added.isEmpty { commitTasks(added + tasks) }
+        return added
+    }
+
+    // Keep edits received from other devices while the confirmation was visible.
+    func undoCapture(_ batch: [DaylineTask], change: Int) {
+        guard change == changeNumber, batch.allSatisfy({ tasks.contains($0) }) else {
+            showToast("These tasks changed. Review them before removing."); return
+        }
+        let ids = Set(batch.map(\.id))
+        _ = undoStack.popLast()
+        commitTasks(tasks.filter { !ids.contains($0.id) }, recordUndo: false, toast: "Capture undone")
+    }
+
     func updateTask(_ updated: DaylineTask, toast: String? = nil) {
         var copy = updated
         copy.updatedAt = DateHelpers.nowEpochMs()
@@ -250,25 +317,23 @@ final class DaylineStore {
         commitTasks(next, toast: markingDone ? "Completed “\(copy.title)”" : "Reopened “\(copy.title)”")
     }
 
-    func planForToday(_ taskId: String) {
-        guard var copy = tasks.first(where: { $0.id == taskId }) else { return }
-        copy.plan = today
-        copy.updatedAt = DateHelpers.nowEpochMs()
-        commitTasks(tasks.map { $0.id == taskId ? copy : $0 }, toast: "Moved to Today")
+    func planForToday(_ id: String) { reschedule(id, to: today) }
+
+    func deferToTomorrow(_ id: String) { reschedule(id, to: DateHelpers.daysFrom(today, offset: 1)) }
+
+    func reschedule(_ id: String, to date: String) {
+        guard let task = tasks.first(where: { $0.id == id }) else { return }
+        let updated = task.planned(on: date)
+        guard updated != task else { return }
+        if focusSession?.taskId == id && date > today { stopFocusSession() }
+        let label = date.isEmpty ? "Plan cleared" : "Planned for \(DateHelpers.dateText(date, today: today))"
+        updateTask(updated, toast: task.due.isEmpty ? label : label + " · Deadline unchanged")
     }
 
-    func deferToTomorrow(_ taskId: String) {
-        guard var copy = tasks.first(where: { $0.id == taskId }) else { return }
-        let tmrw = DateHelpers.daysFrom(today, offset: 1)
-        copy.plan = tmrw
-        if !copy.due.isEmpty && copy.due <= today {
-            copy.due = tmrw
-        }
-        copy.updatedAt = DateHelpers.nowEpochMs()
-        if focusSession?.taskId == taskId {
-            stopFocusSession()
-        }
-        commitTasks(tasks.map { $0.id == taskId ? copy : $0 }, toast: "Moved to Tomorrow")
+    func setPriority(_ id: String, _ value: TaskPriority) {
+        guard var task = tasks.first(where: { $0.id == id }), task.priority != value else { return }
+        task.priority = value
+        updateTask(task, toast: "\(value.label) priority")
     }
 
     func deleteTask(_ taskId: String) {
@@ -300,11 +365,19 @@ final class DaylineStore {
 
     func skipNextUp() {
         guard let current = nextUpTask else { return }
+        skips[current.id, default: 0] += 1
+        UserDefaults.standard.set(today, forKey: "skipDay")
+        UserDefaults.standard.set(skips, forKey: "skipCounts")
         skippedNextUpIds.insert(current.id)
-        let pool = todayOpenTasks.isEmpty ? openTasks : todayOpenTasks
-        if pool.allSatisfy({ skippedNextUpIds.contains($0.id) }) {
-            skippedNextUpIds.removeAll()
+        if nextUpContext.recommend(suggestionPool, excluding: skippedNextUpIds) == nil {
+            skippedNextUpIds = [current.id]
         }
+    }
+
+    func focusFromKeyboard(_ task: DaylineTask) {
+        guard !task.isCompleted else { return }
+        if focusSession?.taskId == task.id { toggleFocusTimer() }
+        else { startFocus(for: task) }
     }
 
     func undo() {
@@ -633,14 +706,40 @@ final class DaylineStore {
         dayRolloverTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.refreshSchedule()
                 let nowDay = DateHelpers.localDate()
                 if nowDay != self.today {
                     self.today = nowDay
+                    self.skips.removeAll()
+                    self.skippedNextUpIds.removeAll()
                     self.selectedCalendarDate = nowDay
                     self.calendarMonth = String(nowDay.prefix(7))
                     self.onMenuBarNeedsRefresh?()
                 }
             }
+        }
+    }
+}
+
+
+// EventKit requires full access for reads. Only local time intervals leave this actor.
+private actor CalendarAvailability {
+    private let calendar = EKEventStore()
+
+    func load(requestAccess: Bool) async -> [DateInterval]? {
+        if requestAccess && EKEventStore.authorizationStatus(for: .event) == .notDetermined {
+            guard (try? await calendar.requestFullAccessToEvents()) == true else { return nil }
+        }
+        guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else { return nil }
+        let now = Date()
+        let query = calendar.predicateForEvents(withStart: now, end: now.addingTimeInterval(4 * 3600), calendars: nil)
+        return calendar.events(matching: query).compactMap { event in
+            guard !event.isAllDay, event.status != .canceled, event.availability != .free,
+                  event.endDate > event.startDate,
+                  event.notes?.hasSuffix("Synced by Dayline") != true,
+                  event.attendees?.contains(where: { $0.isCurrentUser && $0.participantStatus == .declined }) != true
+            else { return nil }
+            return DateInterval(start: event.startDate, end: event.endDate)
         }
     }
 }
