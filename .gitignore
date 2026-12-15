@@ -1,5 +1,7 @@
 node_modules/
 dist/
+macos/.build/
+macos/.swiftpm/
 __pycache__/
 *.pyc
 .DS_Store

@@ -179,6 +179,21 @@ Dayline ships with a standards-compliant **Model Context Protocol (MCP `2025-03-
 
 Requires Node.js 22.12+ (and Python 3.11+ with `cryptography` for the self-hosted API/MCP server).
 
+### Native macOS App (`Dayline.app`)
+Dayline also includes a pure Swift 6 / SwiftUI / AppKit native macOS app (`macos/`) with zero Electron or WebView overhead:
+- **Full desktop workspace** matching Dayline’s Today Pulse, Next Up, Monthly Calendar, Focus Mode, `⌘K` search, and `⌘Z` undo.
+- **Menu Bar companion:** Shows remaining Today count or a live Focus timer countdown (`14:32`) directly in the macOS menu bar with a fast popover.
+- **Global Quick Capture (`⌥ Space`):** Floating Spotlight-style capture bar accessible over any app or full-screen Space with live parsed preview chips and zero Accessibility permissions required.
+- **Native Apple On-Device Speech + Optional Server Cloud Dictation:** Instant `SFSpeechRecognizer` dictation with optional Gemini/OpenAI/Opus server transcription.
+- **Offline-first 3-way sync:** Syncs bidirectionally with the same Dayline server (`/api/task-sync` and `/api/gcal/*`) as your mobile PWA and Muse MCP server.
+
+```sh
+npm run test:macos    # Runs 62 native Swift parser, ranking, sync & ICS tests
+npm run build:macos   # Compiles arm64 release, signs, and installs /Applications/Dayline.app
+```
+
+### Web PWA & Server
+
 ```sh
 npm ci
 npm test          # Runs frontend parser, provider, MCP bridge & GCal reliability tests
