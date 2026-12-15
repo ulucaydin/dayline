@@ -61,6 +61,43 @@ private final class PCMBufferBox: @unchecked Sendable {
 
 private enum CaptureError: Error { case format }
 
+public enum VoiceProblem: Equatable, Sendable, Error {
+    case noServer, missingKey, billing, rejected, rateLimit, unavailable
+
+    public init(code: String?, status: Int?) {
+        switch code {
+        case "missing_key": self = .missingKey
+        case "billing": self = .billing
+        case "key_rejected": self = .rejected
+        case "rate_limit": self = .rateLimit
+        default: self = status == 402 ? .billing : (status == 429 ? .rateLimit : .unavailable)
+        }
+    }
+
+    public func message(for provider: VoiceCaptureProvider) -> String {
+        let name = provider == .gemini ? "Gemini" : "OpenAI"
+        switch self {
+        case .noServer: return "Set your Dayline server URL in Settings."
+        case .missingKey: return "Add your \(name) API key in Settings → Voice & Capture."
+        case .billing: return "\(name) API credits unavailable. Check billing or replace the key."
+        case .rejected: return "\(name) rejected access. Check the API key and permissions."
+        case .rateLimit: return "\(name) rate limit reached. Try again shortly."
+        case .unavailable: return "\(name) couldn’t process this recording."
+        }
+    }
+}
+
+extension VoiceCaptureProvider {
+    public var usesCloudAudio: Bool { self == .openai || self == .gemini }
+
+    public func localReason(server: String, available: Bool?, recentFailure: VoiceProblem?) -> VoiceProblem? {
+        guard usesCloudAudio else { return nil }
+        if server.isEmpty { return .noServer }
+        if available == false { return .missingKey }
+        return recentFailure
+    }
+}
+
 @Observable
 @MainActor
 public final class SpeechCoordinator {
@@ -68,39 +105,47 @@ public final class SpeechCoordinator {
     public private(set) var phase: Phase = .idle
     public private(set) var transcript = ""
     public private(set) var errorMessage = ""
+    public private(set) var fallbackNotice = ""
+    public private(set) var activeProvider: VoiceCaptureProvider = .device
+    private var failures: [VoiceCaptureProvider: (issue: VoiceProblem, until: Date)] = [:]
+
+    public func recentFailure(_ provider: VoiceCaptureProvider) -> VoiceProblem? {
+        guard let failure = failures[provider], failure.until > Date() else { return nil }
+        return failure.issue
+    }
+
+    public func retryCloud(_ provider: VoiceCaptureProvider) { failures[provider] = nil }
+
     private var engine: AVAudioEngine?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var recognition: SFSpeechRecognitionTask?
     private var audio = PCMBufferBox()
-    private var provider: VoiceCaptureProvider = .device
     private var server = ""
     private var generation = 0
     private var segment = 0
     private var prefix = ""
     private var timer: Task<Void, Never>?
     private var upload: Task<Void, Never>?
-    private var completion: ((VoiceResult) -> Void)?
+    private var completion: ((VoiceResult, String) -> Void)?
 
     public init() {}
 
     public func start(provider: VoiceCaptureProvider, serverURL: String, minutes: Int,
-                      onFinish: @escaping (VoiceResult) -> Void) {
+                      available: Bool? = nil, onFinish: @escaping (VoiceResult, String) -> Void) {
         guard phase == .idle else { return }
         cancel()
         let id = generation
-        self.provider = provider
+        let reason = provider.localReason(server: serverURL, available: available, recentFailure: recentFailure(provider))
+        fallbackNotice = reason?.message(for: provider) ?? ""
+        activeProvider = reason == nil ? provider : .device
         server = serverURL
         completion = onFinish
         phase = .starting
-        if (provider == .gemini || provider == .openai) && server.isEmpty {
-            fail("Set the Dayline server URL in Settings for cloud dictation.")
-            return
-        }
         Task { [self] in
             let allowed = await requestMicrophonePermission()
             guard id == generation else { return }
             guard allowed else { fail("Allow Dayline to use the microphone in System Settings → Privacy & Security."); return }
-            if provider == .device || provider == .opus {
+            if !activeProvider.usesCloudAudio {
                 let permitted = await requestSpeechPermission()
                 guard id == generation else { return }
                 guard permitted else { fail("Enable Speech Recognition for Dayline in System Settings → Privacy & Security."); return }
@@ -127,7 +172,7 @@ public final class SpeechCoordinator {
         timer?.cancel()
         upload?.cancel()
         stopEngine()
-        request?.endAudio()
+        if phase == .listening { request?.endAudio() }
         request = nil
         recognition?.cancel()
         recognition = nil
@@ -136,12 +181,15 @@ public final class SpeechCoordinator {
         prefix = ""
         transcript = ""
         errorMessage = ""
+        fallbackNotice = ""
         phase = .idle
     }
 
     private func fail(_ message: String) {
         let draft = transcript
+        let notice = fallbackNotice
         cancel()
+        fallbackNotice = notice
         transcript = draft
         errorMessage = message
     }
@@ -164,11 +212,23 @@ public final class SpeechCoordinator {
             audio.reset()
             guard wav.count > 44 else { fail("No sound recorded. Try again."); return }
             upload = Task {
+                guard id == generation else { return }
+                let provider = activeProvider
                 do {
                     let result = try await DaylineAPIClient(baseURL: server).transcribeAudio(wavData: wav, provider: provider)
-                    if id == generation { deliver(result) }
+                    guard id == generation else { return }
+                    retryCloud(provider)
+                    deliver(result)
                 } catch {
-                    if id == generation { fail(error.localizedDescription) }
+                    guard id == generation, !Task.isCancelled else { return }
+                    let issue = error as? VoiceProblem ?? .unavailable
+                    // Avoid repeatedly uploading audio to a blocked account. A new key resets this immediately.
+                    if issue != .unavailable {
+                        failures[provider] = (issue, Date().addingTimeInterval(issue == .rateLimit ? 60 : 300))
+                    }
+                    fallbackNotice = issue.message(for: provider)
+                    activeProvider = .device
+                    await recoverRecording(wav, id: id)
                 }
             }
         }
@@ -182,7 +242,7 @@ public final class SpeechCoordinator {
         recognition?.cancel()
         recognition = nil
         let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard provider == .opus, !text.isEmpty, !server.isEmpty else { deliver(VoiceResult(text: text)); return }
+        guard activeProvider == .opus, !text.isEmpty, !server.isEmpty else { deliver(VoiceResult(text: text)); return }
         let id = generation
         upload = Task {
             let cleaned = try? await DaylineAPIClient(baseURL: server).cleanupTranscript(text: text)
@@ -196,8 +256,57 @@ public final class SpeechCoordinator {
             fail("No speech detected. Try again."); return
         }
         let callback = completion
+        let notice = fallbackNotice
         cancel()
-        callback?(result)
+        callback?(result, notice)
+    }
+
+    // Replay the already captured audio in memory. Never upload to a different provider.
+    private func recoverRecording(_ wav: Data, id: Int) async {
+        let allowed = await requestSpeechPermission()
+        guard generation == id, !Task.isCancelled else { return }
+        guard allowed else {
+            fail("Allow Speech Recognition in System Settings → Privacy & Security for local recovery.")
+            return
+        }
+        guard let recognizer = SFSpeechRecognizer(locale: Locale.current), recognizer.isAvailable,
+              recognizer.supportsOnDeviceRecognition, let buffer = Self.recoveryBuffer(wav) else {
+            fail("On-device speech is unavailable for this language.")
+            return
+        }
+        let req = SFSpeechAudioBufferRecognitionRequest()
+        req.requiresOnDeviceRecognition = true
+        req.shouldReportPartialResults = false
+        req.addsPunctuation = true
+        request = req
+        recognition = Self.recognize(recognizer, req) { [weak self] text, final, failed in
+            guard let self, generation == id, phase == .finishing else { return }
+            if final, let text { deliver(VoiceResult(text: text)) }
+            else if failed { fail("Couldn’t recover speech on this Mac. Please try again.") }
+        }
+        req.append(buffer)
+        req.endAudio()
+        let timeout = 30 + Int(buffer.frameLength) / 16_000
+        timer = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(timeout))
+            if !Task.isCancelled, self?.generation == id { self?.fail("Local speech recognition timed out.") }
+        }
+    }
+
+    // PCMBufferBox writes a fixed 44-byte header followed by mono, little-endian Int16 samples.
+    package static func recoveryBuffer(_ wav: Data) -> AVAudioPCMBuffer? {
+        guard wav.count > 44, wav.count <= 44 + 420 * 32_000, wav.count.isMultiple(of: 2),
+              let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount((wav.count - 44) / 2)),
+              let samples = buffer.floatChannelData?[0] else { return nil }
+        buffer.frameLength = buffer.frameCapacity
+        wav.withUnsafeBytes { bytes in
+            for index in 0..<Int(buffer.frameLength) {
+                let sample = bytes.loadUnaligned(fromByteOffset: 44 + index * 2, as: Int16.self)
+                samples[index] = Float(Int16(littleEndian: sample)) / 32768
+            }
+        }
+        return buffer
     }
 
     private func startApple(_ id: Int) {

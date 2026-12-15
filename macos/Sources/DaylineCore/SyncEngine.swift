@@ -373,6 +373,13 @@ public enum DaylineAPIError: Error, LocalizedError, Sendable {
     }
 }
 
+// Never follow a redirect with a provider key or recording in the request body.
+private final class NoCaptureRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest) async -> URLRequest? { nil }
+}
+
 public struct DaylineAPIClient: Sendable {
     public let baseURL: String
     private let session: URLSession
@@ -465,11 +472,33 @@ public struct DaylineAPIClient: Sendable {
         return try JSONDecoder().decode(CaptureAvailability.self, from: data)
     }
 
+    public func saveCaptureKey(_ key: String, provider: VoiceCaptureProvider) async throws -> CaptureAvailability {
+        let url = try endpoint("api/capture-keys")
+        guard url.scheme?.lowercased() == "https", url.host != nil, url.user == nil, url.password == nil,
+              provider == .openai || provider == .gemini else { throw DaylineAPIError.invalidURL }
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (16...512).contains(trimmed.utf8.count), trimmed.utf8.allSatisfy({ (33...126).contains($0) }) else {
+            throw DaylineAPIError.serverError(400, "Enter a valid provider API key.")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 10
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(["provider": provider.rawValue, "key": trimmed])
+        let (data, response) = try await session.data(for: request, delegate: NoCaptureRedirects())
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let status = try? JSONDecoder().decode(CaptureAvailability.self, from: data),
+              status.personalKeys[provider.rawValue] == true else {
+            throw DaylineAPIError.serverError(400, "The server couldn’t save this key. Check the key and connection.")
+        }
+        return status
+    }
+
     public func transcribeAudio(wavData: Data, provider: VoiceCaptureProvider) async throws -> VoiceResult {
         var req = URLRequest(url: try endpoint("api/dictation?provider=\(provider.rawValue)"))
         req.httpMethod = "POST"
         let boundary = UUID().uuidString
-        req.timeoutInterval = 75
+        req.timeoutInterval = wavData.count > 960_044 ? 75 : 18
         req.cachePolicy = .reloadIgnoringLocalCacheData
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         var body = Data()
@@ -480,10 +509,10 @@ public struct DaylineAPIClient: Sendable {
         body.append(wavData)
         body.append(contentsOf: "\r\n--\(boundary)--\r\n".utf8)
         req.httpBody = body
-        let (data, resp) = try await session.data(for: req)
+        let (data, resp) = try await session.data(for: req, delegate: NoCaptureRedirects())
         guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String ?? ""
-            throw DaylineAPIError.serverError((resp as? HTTPURLResponse)?.statusCode ?? 500, msg)
+            let code = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["code"] as? String
+            throw VoiceProblem(code: code, status: (resp as? HTTPURLResponse)?.statusCode)
         }
         return try JSONDecoder().decode(VoiceResult.self, from: data)
     }

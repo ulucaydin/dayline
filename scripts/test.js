@@ -19,6 +19,12 @@ assert.deepEqual(parseVoiceTasks('Call Alex tomorrow. Send report Friday for wor
   { kind: 'create', target: '', fields: { title: 'Send report', due: '2026-12-11', space: 'work' } },
 ]);
 
+// Local recovery may return one continuous sentence without model-provided actions.
+assert.deepEqual(parseVoiceTasks('Call Alex tomorrow and send the report Friday for work', today, false), [
+  { kind: 'create', target: '', fields: { title: 'Call Alex', due: '2026-12-08' } },
+  { kind: 'create', target: '', fields: { title: 'Send the report', due: '2026-12-11', space: 'work' } },
+]);
+
 const captureCases = [
   ['sign up for the trump account within the next 7 days', { title: 'sign up for the trump account', due: '2026-12-14' }],
   ['sign up for the trump account within 7 days', { title: 'sign up for the trump account', due: '2026-12-14' }],

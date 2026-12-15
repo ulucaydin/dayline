@@ -110,7 +110,8 @@ final class DaylineStore {
     var gcalStatus: GCalStatus = GCalStatus()
     var isGCalSyncing: Bool = false
     var gcalError: String = ""
-    var captureAvailability: CaptureAvailability = CaptureAvailability()
+    private(set) var captureAvailability = CaptureAvailability()
+    private var availabilityRevision = 0
 
     // Services
     let speech = SpeechCoordinator()
@@ -485,6 +486,10 @@ final class DaylineStore {
 
     func updateServerURL(_ raw: String) {
         let normalized = ServerConfigLoader.normalizeBaseURL(raw)
+        if serverURL != normalized {
+            setCaptureAvailability(CaptureAvailability())
+            for provider in VoiceCaptureProvider.allCases { speech.retryCloud(provider) }
+        }
         serverURL = normalized
         ServerConfigLoader.saveServerURL(normalized)
         if normalized.isEmpty {
@@ -508,6 +513,7 @@ final class DaylineStore {
 
     func setVoiceProvider(_ provider: VoiceCaptureProvider) {
         voiceProvider = provider
+        if provider.usesCloudAudio { refreshCaptureAvailability() }
         persist()
     }
 
@@ -562,17 +568,31 @@ final class DaylineStore {
         }
     }
 
+    func setCaptureAvailability(_ status: CaptureAvailability) {
+        availabilityRevision += 1
+        captureAvailability = status
+    }
+
+    func refreshCaptureAvailability() {
+        guard !serverURL.isEmpty else { return }
+        let target = serverURL
+        let revision = availabilityRevision
+        Task {
+            guard let status = try? await DaylineAPIClient(baseURL: target).fetchDictationAvailability(),
+                  revision == availabilityRevision, target == serverURL else { return }
+            setCaptureAvailability(status)
+        }
+    }
+
     func refreshRemoteMetadata() {
+        refreshCaptureAvailability()
         guard !serverURL.isEmpty else { return }
         let url = serverURL
         Task {
             let api = DaylineAPIClient(baseURL: url)
-            if let status = try? await api.fetchGCalStatus() {
+            if let status = try? await api.fetchGCalStatus(), url == serverURL {
                 gcalStatus = status
                 if status.lastError.isEmpty { gcalError = "" }
-            }
-            if let avail = try? await api.fetchDictationAvailability() {
-                captureAvailability = avail
             }
         }
     }

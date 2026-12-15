@@ -52,6 +52,11 @@ struct SettingsView: View {
                     .font(.system(size: 11.5))
                     .foregroundStyle(DaylineTheme.muted)
 
+                if store.voiceProvider.usesCloudAudio {
+                    ProviderKeySettings(store: store, provider: store.voiceProvider)
+                        .id(store.voiceProvider.rawValue + store.serverURL)
+                }
+
                 Toggle("Instant voice capture (⌥ Space)", isOn: Binding(
                     get: { store.globalHotkeyEnabled },
                     set: { store.setGlobalHotkeyEnabled($0) }
@@ -157,6 +162,74 @@ struct SettingsView: View {
         if panel.runModal() == .OK, let url = panel.url, let data = try? Data(contentsOf: url) {
             if let err = store.importBackupJSON(data) {
                 testStatus.value = err
+            }
+        }
+    }
+}
+
+private struct ProviderKeySettings: View {
+    @Bindable var store: DaylineStore
+    let provider: VoiceCaptureProvider
+    @StateObject private var key = StateBox("")
+    @StateObject private var saving = StateBox(false)
+    @StateObject private var message = StateBox("")
+
+    var body: some View {
+        let status = store.captureAvailability
+        let name = provider == .gemini ? "Gemini" : "OpenAI"
+        let available = status.providers[provider.rawValue]
+        let recent = store.speech.recentFailure(provider)
+        let reason = provider.localReason(server: store.serverURL, available: available, recentFailure: recent)
+        VStack(alignment: .leading, spacing: 6) {
+            if let reason {
+                let issue = reason == .missingKey ? "No \(name) API key." : reason.message(for: provider)
+                Text(issue + " Using Apple Speech.").font(.caption)
+                if recent != nil && available != false {
+                    Button("Retry cloud on next capture") { store.speech.retryCloud(provider) }
+                }
+            } else if available == true {
+                Text(status.personalKeys[provider.rawValue] == true ? "\(name) API key saved" : "Using server \(name) key")
+                    .font(.caption)
+            } else {
+                HStack {
+                    Text("\(name) key status unknown").font(.caption)
+                    Button("Check again") { store.refreshCaptureAvailability() }
+                }
+            }
+
+            if status.canSaveKeys, let url = URL(string: store.serverURL), url.scheme == "https", let host = url.host {
+                HStack {
+                    SecureField(available == true ? "Replace \(name) API key" : "\(name) API key", text: $key.value)
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(saving.value)
+                    Button(saving.value ? "Saving…" : "Save key", action: save)
+                        .disabled(key.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || saving.value)
+                }
+                Text("Stored encrypted on \(host)").font(.caption).foregroundStyle(.secondary)
+            }
+            if !message.value.isEmpty { Text(message.value).font(.caption).foregroundStyle(.red) }
+        }
+        .onDisappear { key.value = "" }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+            if (note.object as? NSWindow)?.title == "Dayline Settings" { key.value = "" }
+        }
+    }
+
+    private func save() {
+        let target = store.serverURL
+        let input = key.value
+        key.value = ""
+        message.value = ""
+        saving.value = true
+        Task {
+            defer { saving.value = false }
+            do {
+                let status = try await DaylineAPIClient(baseURL: target).saveCaptureKey(input, provider: provider)
+                guard store.serverURL == target else { return }
+                store.setCaptureAvailability(status)
+                store.speech.retryCloud(provider)
+            } catch {
+                message.value = "Couldn’t save the key. Check the key and your server connection."
             }
         }
     }

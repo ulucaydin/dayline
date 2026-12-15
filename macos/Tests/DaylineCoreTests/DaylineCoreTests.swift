@@ -1,3 +1,4 @@
+import AVFoundation
 import DaylineCore
 import Foundation
 
@@ -23,7 +24,7 @@ struct DaylineCoreTestRunner {
         }
     }
 
-    static func main() {
+    static func main() async {
         let today = "2026-12-07" // Monday
 
         let captureCases: [(String, ParsedCapture)] = [
@@ -163,6 +164,55 @@ struct DaylineCoreTestRunner {
         let rejected = try? JSONDecoder().decode(VoiceResult.self, from: Data(update.utf8))
         expectEqual(rejected?.tasks(today: today), [], "A voice capture cannot overwrite a task")
 
+        let server = "https://example.invalid/dayline/"
+        for provider in [VoiceCaptureProvider.gemini, .openai] {
+            expectEqual(provider.localReason(server: server, available: true, recentFailure: nil), nil, "Configured cloud")
+            expectEqual(provider.localReason(server: server, available: nil, recentFailure: nil), nil, "Try while loading")
+            expectEqual(provider.localReason(server: server, available: false, recentFailure: nil), .missingKey, "Skip upload without a key")
+            expectEqual(provider.localReason(server: "", available: nil, recentFailure: nil), .noServer, "Offline setup")
+            expectEqual(provider.localReason(server: server, available: true, recentFailure: .billing), .billing, "Skip depleted account")
+        }
+        expectEqual(VoiceCaptureProvider.device.localReason(server: "", available: false, recentFailure: .billing), nil, "Local stays local")
+        expectEqual(VoiceProblem(code: "key_rejected", status: 403), .rejected, "Access denied")
+        expectEqual(VoiceProblem(code: nil, status: 429), .rateLimit, "Rate limit")
+        expectEqual(VoiceProblem(code: "private provider data", status: 502), .unavailable, "Drop upstream details")
+        var wav = Data(repeating: 0, count: 44)
+        expectTrue(SpeechCoordinator.recoveryBuffer(wav) == nil, "Reject empty audio")
+        wav.append(contentsOf: [0, 64, 0, 192, 0, 128])
+        let recovered = SpeechCoordinator.recoveryBuffer(wav)
+        expectEqual(recovered?.format.sampleRate, 16000, "Replay sample rate")
+        expectEqual(recovered?.frameLength, 3, "Replay without WAV header")
+        expectEqual(recovered?.floatChannelData?[0][0], 0.5, "Positive PCM sample")
+        expectEqual(recovered?.floatChannelData?[0][1], -0.5, "Negative PCM sample")
+        expectEqual(recovered?.floatChannelData?[0][2], -1, "Minimum PCM sample")
+        let recoveredTasks = VoiceResult(text: "Call Alex tomorrow and send the report Friday for work").tasks(today: today)
+        expectEqual(recoveredTasks.map(\.due), ["2026-12-08", "2026-12-11"], "Recover both dates locally")
+        expectEqual(recoveredTasks.last?.space, .work, "Recover work category locally")
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [VoiceFixture.self]
+        let session = URLSession(configuration: config)
+        let api = DaylineAPIClient(baseURL: server, session: session)
+        for provider in [VoiceCaptureProvider.gemini, .openai] {
+            do {
+                _ = try await api.transcribeAudio(wavData: wav, provider: provider)
+                expectTrue(false, "Expected a cloud error")
+            } catch {
+                expectEqual(error as? VoiceProblem, provider == .gemini ? .billing : .missingKey, "Live error contract")
+            }
+            let successful = DaylineAPIClient(baseURL: server + "success/", session: session)
+            let result = try? await successful.transcribeAudio(wavData: wav, provider: provider)
+            expectEqual(result?.tasks(today: today).first?.title, "Call Alex", "Process cloud voice response")
+            let status = try? await api.saveCaptureKey("test-only-placeholder-value", provider: provider)
+            expectEqual(status?.personalKeys[provider.rawValue], true, "Key saved for correct provider")
+        }
+        do {
+            let unsafe = DaylineAPIClient(baseURL: "http://example.invalid/dayline/", session: session)
+            _ = try await unsafe.saveCaptureKey("test-only-placeholder-value", provider: .openai)
+            expectTrue(false, "Disallow cleartext API keys")
+        } catch DaylineAPIError.invalidURL {} catch { expectTrue(false, "Reject before networking") }
+        session.invalidateAndCancel()
+
         // Weekend rollover checks
         expectEqual(
             CaptureParser.parse("Submit expenses by the end of this week", today: "2026-12-12"),
@@ -252,5 +302,33 @@ struct DaylineCoreTestRunner {
             exit(1)
         }
         print("DaylineCoreTests passed (\(checks) parser, ranking, sync rebase & ICS checks).")
+    }
+}
+
+private final class VoiceFixture: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        guard let url = request.url, request.httpMethod == "POST" else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let reply: (Int, String)
+        switch (url.path, url.query) {
+        case ("/dayline/api/dictation", "provider=gemini"):
+            reply = (402, #"{"code":"billing"}"#)
+        case ("/dayline/api/dictation", "provider=openai"):
+            reply = (503, #"{"code":"missing_key"}"#)
+        case ("/dayline/success/api/dictation", _):
+            reply = (200, #"{"text":"Call Alex","actions":[{"kind":"create","fields":{"title":"Call Alex"}}]}"#)
+        case ("/dayline/api/capture-keys", nil):
+            reply = (200, #"{"canSaveKeys":true,"personalKeys":{"openai":true,"gemini":true},"providers":{"openai":true,"gemini":true}}"#)
+        default: reply = (404, "{}")
+        }
+        let response = HTTPURLResponse(url: url, statusCode: reply.0, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(reply.1.utf8))
+        client?.urlProtocolDidFinishLoading(self)
     }
 }

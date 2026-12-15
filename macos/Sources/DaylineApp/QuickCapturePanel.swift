@@ -40,13 +40,14 @@ final class QuickCapturePanelController: NSObject, NSWindowDelegate {
         voicePanel = true
         present(VoicePanel(store: store, retry: { [weak self] in self?.listen(space: space, due: due, plan: plan) },
                            cancel: { [weak self] in self?.hide() }))
-        speech.start(provider: store.voiceProvider, serverURL: store.serverURL, minutes: store.voiceLimit) { [weak self] result in
+        speech.start(provider: store.voiceProvider, serverURL: store.serverURL, minutes: store.voiceLimit,
+                     available: store.captureAvailability.providers[store.voiceProvider.rawValue]) { [weak self] result, notice in
             guard let self else { return }
             let batch = store.saveVoice(result, space: space, due: due, plan: plan)
             let change = store.changeNumber
-            present(VoiceReceipt(store: store, tasks: batch, change: change, close: { [weak self] in self?.hide() }))
+            present(VoiceReceipt(store: store, tasks: batch, change: change, notice: notice, close: { [weak self] in self?.hide() }))
             closeTimer = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(batch.count > 1 ? 8 : 5))
+                try? await Task.sleep(for: .seconds(batch.count > 1 || !notice.isEmpty ? 8 : 5))
                 if !Task.isCancelled { self?.hide() }
             }
         }
@@ -161,17 +162,21 @@ private struct VoicePanel: View {
                 Group {
                     switch speech.phase {
                     case .starting: Text("Starting microphone…")
-                    case .listening: Text("Listening · \(store.voiceProvider.label)")
-                    case .finishing: Text("Finishing capture…")
+                    case .listening: Text("Listening · \(speech.activeProvider.label)")
+                    case .finishing: Text(speech.fallbackNotice.isEmpty ? "Finishing capture…" : "Finishing on this Mac…")
                     case .idle: Text("Nothing saved")
                     }
                 }
                 .font(.system(size: 14, weight: .bold))
+                if !speech.fallbackNotice.isEmpty {
+                    Text(speech.fallbackNotice).font(.caption).foregroundStyle(DaylineTheme.mutedStrong)
+                }
+                let hint = speech.phase == .listening ? "⌥Space to save · Esc to cancel" : "Esc to cancel"
                 Text(!speech.errorMessage.isEmpty ? speech.errorMessage :
-                        (speech.transcript.isEmpty ? "⌥Space to save · Esc to cancel" : speech.transcript))
+                        (speech.transcript.isEmpty ? hint : speech.transcript))
                     .font(.system(size: 13))
-                    .lineLimit(3)
-                    .truncationMode(.head)
+                    .lineLimit(speech.fallbackNotice.isEmpty ? 3 : 2)
+                    .truncationMode(speech.errorMessage.isEmpty ? .head : .tail)
                     .foregroundStyle(DaylineTheme.mutedStrong)
             }
             Spacer()
@@ -187,7 +192,7 @@ private struct VoicePanel: View {
                 .buttonStyle(.plain).help("Cancel capture (Esc)")
         }
         .padding(20)
-        .frame(width: 620, height: 128)
+        .frame(width: 620, height: 142)
         .foregroundStyle(DaylineTheme.ink)
         .background(DaylineTheme.surface, in: RoundedRectangle(cornerRadius: 18))
     }
@@ -197,6 +202,7 @@ private struct VoiceReceipt: View {
     @Bindable var store: DaylineStore
     let tasks: [DaylineTask]
     let change: Int
+    let notice: String
     let close: () -> Void
 
     var body: some View {
@@ -214,6 +220,9 @@ private struct VoiceReceipt: View {
                         .disabled(change != store.changeNumber)
                 }
                 Button(action: close) { Image(systemName: "xmark").frame(width: 24, height: 24) }.buttonStyle(.plain)
+            }
+            if !notice.isEmpty {
+                Text("Processed on this Mac · \(notice)").font(.caption).foregroundStyle(DaylineTheme.mutedStrong)
             }
             ForEach(tasks.prefix(5)) { task in
                 HStack {
